@@ -63,6 +63,7 @@ class Settings(BaseSettings):
     DATABASE_BACKEND: Literal["sqlite", "turso"] = "sqlite"
     DATABASE_PATH: str = "data/dueszero.db"
     TURSO_DATABASE_URL: Optional[str] = None
+    TURSO_OPERATION_TIMEOUT: float = Field(default=8, ge=0.1, le=30)
     TURSO_AUTH_TOKEN: Optional[SecretStr] = None
     CORS_ORIGINS: str = "http://localhost:3000,http://127.0.0.1:3000"
 

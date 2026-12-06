@@ -72,6 +72,12 @@ The Render Free blueprint configures [the frontend](https://dueszero-frontend.on
 
 New evidence reports store the PDF in a database BLOB with a 1 MiB per-PDF limit. Downloads check SHA-256 before returning bytes. Legacy reports use their original file if available and intact. Generate a new report when a legacy file has disappeared.
 
+### Connectivity and startup
+
+Render health checks use `/health` for process liveness. `/ready` reports whether storage has initialized. During a cold start, API requests that need storage return HTTP 503 with a retry hint and the usual CORS headers. Turso initialization runs outside the HTTP loop. Native libSQL operations run in a separate process with an eight-second default deadline per operation (`TURSO_OPERATION_TIMEOUT`), so stalled network I/O cannot hold the API's Python interpreter lock. Startup schema statements are batched. A database deadline does not replay a write.
+
+The browser bounds individual requests, retries temporary failures on reads once, and shows authentication, availability and server errors separately. A gateway response without CORS headers may still appear to the browser as a network error. Render Free can take time to start a sleeping service before the API can respond at all.
+
 ### Submission release verification for `b90f34c`
 
 Render's authenticated integrations endpoint reported the matching code revision and `turso` storage. An authenticated read succeeded, but subsequent authenticated production probes timed out or returned HTTP 502. Hosted recovery completion, new PDF retrieval, and successful Gemini, Crustdata and Olostep calls remain unverified. The hosted receipt rejected an invalid HMAC with HTTP 401. The production n8n webhook was still unregistered, and publication is pending full hosted signature and replay validation.

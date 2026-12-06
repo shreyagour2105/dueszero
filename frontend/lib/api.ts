@@ -40,28 +40,76 @@ function detailMessage(detail: unknown): { message: string; rule?: string } {
   return { message: "Request failed" };
 }
 
-export async function request<T>(path: string, init: RequestInit & { json?: unknown } = {}): Promise<T> {
-  const headers: Record<string, string> = { ...(init.headers as Record<string, string>) };
-  const token = session.token();
-  if (token) headers.Authorization = `Bearer ${token}`;
-  let body = init.body;
-  if (init.json !== undefined) { headers["Content-Type"] = "application/json"; body = JSON.stringify(init.json); }
-  let res: Response;
+const REQUEST_TIMEOUT_MS = 18_000;
+
+async function unavailableMessage(): Promise<string> {
+  const url = API_BASE.replace(/\/api\/v1$/, "") + "/health";
   try {
-    res = await fetch(API_BASE + path, { ...init, headers, body });
+    const health = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(3000) });
+    if (health.ok) {
+      const status = await health.json();
+      if (status.storage_ready === false) return "The API is starting and waiting for its database. Try again shortly.";
+      return "The API is reachable, but this request failed. Check your connection and try again.";
+    }
+    return "The API is temporarily unavailable. If it is waking up, try again shortly.";
   } catch {
-    throw new ApiError(0, "Cannot reach the DuesZero API. Check that the backend is running.");
+    try {
+      await fetch(url, { mode: "no-cors", cache: "no-store", signal: AbortSignal.timeout(3000) });
+      return "The API host responded, but the browser could not read the response. A gateway or CORS error may be blocking access.";
+    } catch {
+      return "The API host did not respond. Render may be waking the backend. Try again shortly.";
+    }
+  }
+}
+
+async function send(path: string, init: RequestInit & { json?: unknown } = {}): Promise<Response> {
+  const headers = new Headers(init.headers);
+  const token = session.token();
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  let body = init.body;
+  if (init.json !== undefined) {
+    headers.set("Content-Type", "application/json");
+    body = JSON.stringify(init.json);
+  }
+  const retryRead = (!init.method || init.method === "GET") && !init.signal;
+  let res: Response;
+  for (let attempt = 0; ; attempt++) {
+    const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+    const signal = init.signal ? AbortSignal.any([timeout, init.signal]) : timeout;
+    try {
+      res = await fetch(API_BASE + path, { ...init, headers, body, signal });
+    } catch {
+      if (init.signal?.aborted) throw new ApiError(0, "The API request timed out.");
+      if (!retryRead || attempt !== 0) {
+        throw new ApiError(0, timeout.aborted
+          ? "The API did not respond in time. The database may be busy or the backend may be waking up."
+          : await unavailableMessage());
+      }
+      await new Promise(resolve => setTimeout(resolve, 1200));
+      continue;
+    }
+    if (!retryRead || attempt !== 0 || ![502, 503, 504].includes(res.status)) break;
+    const retrySeconds = Number(res.headers.get("Retry-After")) || 1;
+    await new Promise(resolve => setTimeout(resolve, Math.max(0, Math.min(retrySeconds, 3)) * 1000));
   }
   if (res.status === 401 && token && !path.startsWith("/auth/")) {
     session.clear();
     if (typeof window !== "undefined") window.dispatchEvent(new Event("storage"));
   }
   if (!res.ok) {
-    let detail: unknown = res.statusText;
-    try { detail = (await res.json()).detail; } catch { /* non-JSON error */ }
-    const { message, rule } = detailMessage(detail);
+    let detail: unknown;
+    try { detail = (await res.json()).detail; } catch { /* gateway returned a non-JSON body */ }
+    if (detail === undefined && [502, 503, 504].includes(res.status)) {
+      detail = "The API is temporarily unavailable. If it is waking up, try again shortly.";
+    }
+    const { message, rule } = detailMessage(detail ?? (res.statusText || `HTTP ${res.status}`));
     throw new ApiError(res.status, message, rule);
   }
+  return res;
+}
+
+export async function request<T>(path: string, init: RequestInit & { json?: unknown } = {}): Promise<T> {
+  const res = await send(path, init);
   if (res.status === 204) return undefined as T;
   return res.json() as Promise<T>;
 }
@@ -76,8 +124,7 @@ export const api = {
 };
 
 export async function downloadFile(path: string, filename: string) {
-  const res = await fetch(API_BASE + path, { headers: { Authorization: `Bearer ${session.token()}` } });
-  if (!res.ok) throw new ApiError(res.status, "Download failed");
+  const res = await send(path);
   const url = URL.createObjectURL(await res.blob());
   const a = document.createElement("a");
   a.href = url; a.download = filename; a.click();

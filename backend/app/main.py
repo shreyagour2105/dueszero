@@ -1,10 +1,11 @@
 """DuesZero Backend - FastAPI Application Entry Point."""
 
-import asyncio
-from contextlib import asynccontextmanager, suppress
+import logging
+import os
+from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -12,8 +13,8 @@ from app import store
 from app.api.v1 import auth, buyer_intelligence, cases, documents, health, invoices, ops, payments, watches
 from app.core.config import settings
 from app.engine.recovery import Denied, Invalid
-from app.workflows import jobs
-from app.workflows.recovery import run_scheduler
+from app.integrations.turso import StorageUnavailable
+from app.runtime import Runtime
 from app.workflows.supervisor import ModelUnavailable
 
 
@@ -26,19 +27,14 @@ async def lifespan(_app: FastAPI):
         if not origins or any(urlsplit(origin).scheme != "https" or not urlsplit(origin).hostname
                               or "*" in origin or urlsplit(origin).path for origin in origins):
             raise RuntimeError("Production CORS_ORIGINS must list explicit HTTPS origins")
-    store.init()
-    jobs.recover_interrupted()
-    worker = asyncio.create_task(jobs.run_worker())
-    scheduler = asyncio.create_task(run_scheduler(settings.RECOVERY_INTERVAL_SECONDS, jobs.enqueue))
+    runtime = Runtime()
+    _app.state.runtime = runtime
+    runtime.start()
     try:
         yield
     finally:
-        for task in (worker, scheduler):
-            task.cancel()
-        for task in (worker, scheduler):
-            with suppress(asyncio.CancelledError):
-                await task
-        store.close()
+        await runtime.stop()
+        del _app.state.runtime
 
 
 app = FastAPI(
@@ -48,6 +44,40 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+
+def unavailable(code: str, message: str):
+    return JSONResponse(status_code=503, content={"detail": {"code": code, "message": message}},
+                        headers={"Retry-After": "3", "Cache-Control": "no-store"})
+
+
+@app.middleware("http")
+async def wait_for_storage(request: Request, call_next):
+    runtime = getattr(request.app.state, "runtime", None)
+    if (request.url.path.startswith(settings.API_V1_STR + "/")
+            and request.url.path != settings.API_V1_STR + "/health"
+            and runtime is not None and not runtime.ready.is_set()):
+        return unavailable("storage_starting", "The API is waiting for its database. Try again shortly.")
+    try:
+        return await call_next(request)
+    except Exception as exc:
+        logging.getLogger("uvicorn.error").error("API request failed (%s)", type(exc).__name__)
+        return JSONResponse(status_code=500, content={"detail": "The DuesZero API encountered an internal error."})
+
+
+@app.exception_handler(StorageUnavailable)
+async def _storage_unavailable(request: Request, _exc):
+    logging.getLogger("uvicorn.error").warning("Turso operation did not complete")
+    message = "The database did not respond. Try again shortly."
+    if request.method not in {"GET", "HEAD", "OPTIONS"}:
+        message = "The database did not respond. Check whether your change was saved before trying again."
+    return unavailable("storage_unavailable", message)
+
+
+@app.exception_handler(store.StoreBusy)
+async def _store_busy(_, exc):
+    return unavailable("storage_busy", "The database is busy. Try again shortly.")
+
+
 # CORS - configure allowlists in production
 app.add_middleware(
     CORSMiddleware,
@@ -55,6 +85,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Retry-After"],
 )
 
 for module in (health, auth, invoices, payments, documents, cases, ops, buyer_intelligence, watches):
@@ -87,10 +118,21 @@ async def api_status():
 
 
 @app.get("/health")
-async def health_check():
+async def health_check(request: Request):
+    runtime = getattr(request.app.state, "runtime", None)
     return {
         "status": "healthy",
         "service": "dueszero-backend",
         "version": settings.APP_VERSION,
         "environment": settings.ENVIRONMENT,
+        "storage_ready": runtime is not None and runtime.ready.is_set(),
+        "revision": os.getenv("RENDER_GIT_COMMIT"),
     }
+
+
+@app.get("/ready")
+async def readiness(request: Request):
+    runtime = getattr(request.app.state, "runtime", None)
+    if runtime is None or not runtime.ready.is_set():
+        return unavailable("storage_starting", "The API is waiting for its database. Try again shortly.")
+    return {"status": "ready"}

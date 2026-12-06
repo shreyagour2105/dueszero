@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, TYPE_CHECKING
 from app.core.config import settings
 
 if TYPE_CHECKING:
-    from libsql import Connection as LibSQLConnection
+    from app.integrations.turso import RemoteConnection
 
 TABLES = [
     "users", "buyers", "invoices", "payments", "documents", "cases",
@@ -28,20 +28,28 @@ TABLES = [
 RECEIPTS_TABLE = "n8n_receipts"
 
 _lock = threading.RLock()
-_conn: sqlite3.Connection | LibSQLConnection | None = None
+_conn: sqlite3.Connection | RemoteConnection | None = None
+
+
+class StoreBusy(RuntimeError):
+    """Another database operation is holding the shared connection."""
 
 
 @contextmanager
 def serialized():
     """Serialize a synchronous read/modify/write operation within this process."""
-    with _lock:
+    if not _lock.acquire(timeout=4):
+        raise StoreBusy("Timed out waiting for a database operation")
+    try:
         yield
+    finally:
+        _lock.release()
 
 
 @contextmanager
 def atomic():
     """Keep a group of dependent SQLite writes in one transaction."""
-    with _lock:
+    with serialized():
         db = _db()
         if db.in_transaction:
             yield
@@ -51,14 +59,15 @@ def atomic():
             yield
             db.commit()
         except BaseException:
-            db.rollback()
+            if db.in_transaction:
+                db.rollback()
             raise
 
 
 @contextmanager
 def rollback_scope():
     """Run synchronous benchmark operations and discard their writes."""
-    with _lock:
+    with serialized():
         db = _db()
         if not db.in_transaction:
             db.execute("BEGIN IMMEDIATE")
@@ -72,8 +81,9 @@ def rollback_scope():
         try:
             yield
         finally:
-            db.execute("ROLLBACK TO benchmark")
-            db.execute("RELEASE benchmark")
+            if db.in_transaction:
+                db.execute("ROLLBACK TO benchmark")
+                db.execute("RELEASE benchmark")
 
 
 def now() -> str:
@@ -87,7 +97,7 @@ def new_id() -> str:
 def init(path: Optional[str] = None) -> None:
     """Open the configured database, or an explicitly supplied SQLite file."""
     global _conn
-    with _lock:
+    with serialized():
         close()
         remote = path is None and settings.DATABASE_BACKEND == "turso"
         if remote:
@@ -104,20 +114,26 @@ def init(path: Optional[str] = None) -> None:
             if not remote:
                 connection.execute("PRAGMA busy_timeout = 5000")
                 connection.execute("PRAGMA journal_mode = WAL")
+            schema = []
             for table in TABLES:
-                connection.execute(
+                storage_type = "BLOB" if table == report_pdfs.name else "TEXT"
+                schema.extend((
                     f"CREATE TABLE IF NOT EXISTS {table} (id TEXT PRIMARY KEY, org_id TEXT, "
-                    f"seq INTEGER, created_at TEXT, data {'BLOB' if table == report_pdfs.name else 'TEXT'} NOT NULL)"
-                )
-                connection.execute(f"CREATE INDEX IF NOT EXISTS ix_{table}_org ON {table}(org_id)")
-            connection.execute(f"CREATE INDEX IF NOT EXISTS ix_{jobs.name}_queue "
-                               f"ON {jobs.name}(json_extract(data, '$.status'), seq)")
-            connection.execute(
+                    f"seq INTEGER, created_at TEXT, data {storage_type} NOT NULL)",
+                    f"CREATE INDEX IF NOT EXISTS ix_{table}_org ON {table}(org_id)",
+                ))
+            schema.extend((
+                f"CREATE INDEX IF NOT EXISTS ix_{jobs.name}_queue "
+                f"ON {jobs.name}(json_extract(data, '$.status'), seq)",
                 f"CREATE TABLE IF NOT EXISTS {RECEIPTS_TABLE} (event_id TEXT PRIMARY KEY, event TEXT NOT NULL, "
-                "digest TEXT NOT NULL, expires_at INTEGER NOT NULL)"
-            )
-            connection.execute(f"CREATE INDEX IF NOT EXISTS ix_{RECEIPTS_TABLE}_expiry "
-                               f"ON {RECEIPTS_TABLE}(expires_at)")
+                "digest TEXT NOT NULL, expires_at INTEGER NOT NULL)",
+                f"CREATE INDEX IF NOT EXISTS ix_{RECEIPTS_TABLE}_expiry ON {RECEIPTS_TABLE}(expires_at)",
+            ))
+            connection.executescript(";\n".join(schema) + ";")
+            if remote:
+                names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master").fetchall()}
+                if not set(TABLES + [RECEIPTS_TABLE]).issubset(names):
+                    raise turso.StorageUnavailable("Turso schema initialization did not complete")
         except BaseException:
             connection.close()
             raise
@@ -126,13 +142,13 @@ def init(path: Optional[str] = None) -> None:
 
 def close() -> None:
     global _conn
-    with _lock:
+    with serialized():
         if _conn is not None:
             connection, _conn = _conn, None
             connection.close()
 
 
-def _db() -> sqlite3.Connection | LibSQLConnection:
+def _db() -> sqlite3.Connection | RemoteConnection:
     if _conn is None:
         init()
     return _conn  # type: ignore[return-value]
@@ -161,7 +177,7 @@ class Table:
         rec["id"] = id or new_id()
         rec["org_id"] = org_id
         rec.setdefault("created_at", now())
-        with _lock:
+        with serialized():
             _db().execute(
                 f"INSERT INTO {self.name}(id, org_id, seq, created_at, data) "
                 f"SELECT ?, ?, COALESCE(MAX(seq), 0) + 1, ?, ? FROM {self.name}",
@@ -170,7 +186,7 @@ class Table:
         return rec
 
     def get(self, id: str, org_id: Optional[str]) -> Optional[Dict[str, Any]]:
-        with _lock:
+        with serialized():
             row = _db().execute(f"SELECT data FROM {self.name} WHERE id=?", (id,)).fetchone()
         if not row:
             return None
@@ -186,7 +202,7 @@ class Table:
             q += " WHERE org_id=?"
             args.append(org_id)
         q += " ORDER BY seq"
-        with _lock:
+        with serialized():
             rows = _db().execute(q, args).fetchall()
         out = [json.loads(r[0]) for r in rows]
         for k, v in filters.items():
@@ -234,13 +250,13 @@ report_pdfs = Table("report_pdfs")
 
 
 def put_pdf(report_id: str, org: str, pdf: bytes) -> None:
-    with _lock:
+    with serialized():
         _db().execute(f"INSERT INTO {report_pdfs.name}(id, org_id, data) VALUES (?, ?, ?)",
                       (report_id, org, pdf))
 
 
 def get_pdf(report_id: str, org: str) -> bytes | None:
-    with _lock:
+    with serialized():
         row = _db().execute(f"SELECT data FROM {report_pdfs.name} WHERE id=? AND org_id=?",
                             (report_id, org)).fetchone()
     return bytes(row[0]) if row else None
@@ -259,5 +275,5 @@ def find_jobs(statuses: tuple[str, ...], *, org: str | None = None, kind: str | 
     if limit is not None:
         sql += " LIMIT ?"
         params.append(limit)
-    with _lock:
+    with serialized():
         return [json.loads(row[0]) for row in _db().execute(sql, params).fetchall()]
