@@ -94,14 +94,16 @@ def finish_job(client, auth, response):
 
 
 def test_full_autonomous_recovery_flow(client, auth, no_network):
-    r = client.post(f"{H}/demo/run", headers=auth, json={"buyer_domain": "fake.example"})
+    r = client.post(f"{H}/demo/run", headers=auth, json={"mode": "live", "buyer_domain": "fake.example"})
     job = finish_job(client, auth, r)
     assert job["status"] == "completed", job
     out = job["result"]
     names = {s["name"]: s for s in out["steps"]}
     failed = [s for s in out["steps"] if not s["ok"]]
-    assert not failed, failed
-    assert out["verified"] and out["awaiting_approval"]
+    # The fixture verifies Crustdata but deliberately leaves Olostep unconfigured.
+    assert [step["name"] for step in failed] == ["Investigate buyer"]
+    assert "Olostep: not_configured" in failed[0]["summary"]
+    assert not out["verified"] and out["awaiting_approval"]
     assert "₹85,000.00" in names["Reconcile partial payment"]["summary"]
     # case state
     case = client.get(f"{H}/cases/{out['case_id']}", headers=auth).json()

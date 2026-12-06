@@ -3,9 +3,9 @@ from collections import defaultdict
 from datetime import date, timedelta
 from decimal import Decimal
 from shutil import which
-from typing import List, Optional
+from typing import List, Literal, Optional
 
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -207,18 +207,23 @@ def eval_history(user=auth.CurrentUser):
 
 
 class DemoIn(BaseModel):
+    mode: Literal["synthetic", "live"] = "synthetic"
     buyer_domain: str = Field(default="", max_length=120, pattern=r"^[a-z0-9.\-]*$")
 
 
 @router.post("/demo/run", status_code=202)
 def run_demo(body: DemoIn, user=auth.CurrentUser):
     return jobs.public(jobs.enqueue(user["org_id"], "demo", user_email=user["email"],
-                                    buyer_domain=body.buyer_domain.strip().lower()))
+                                    buyer_domain=body.buyer_domain.strip().lower() if body.mode == "live" else "",
+                                    mode=body.mode))
 
 
 @router.get("/recovery/jobs/{job_id}")
-def recovery_job(job_id: str, user=auth.CurrentUser):
-    job = store.jobs.get(job_id, user["org_id"])
+def recovery_job(job_id: str, response: Response, claims=Depends(auth.current_claims)):
+    response.headers["Cache-Control"] = "no-store"
+    authenticated, job = store.poll_job(claims["sub"], claims["org"], job_id)
+    if not authenticated:
+        raise HTTPException(status_code=401, detail="user no longer exists")
     if job is None:
         raise HTTPException(status_code=404, detail="Recovery job not found")
     return jobs.public(job)

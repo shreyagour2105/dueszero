@@ -112,7 +112,7 @@ def test_required_model_refuses_fallback(client, auth, no_network, monkeypatch):
     path = f"{H}/cases/{inv['case_id']}"
     response = client.post(f"{path}/run", headers=auth)
     job = finish_job(client, auth, response)
-    assert job["status"] == "failed" and job["phase"] == "Model unavailable"
+    assert job["status"] == "failed" and job["error_code"] == "provider"
     assert client.get(path, headers=auth).json()["messages"] == []
     runs = store.recovery_runs.list(inv["org_id"], case_id=inv["case_id"])
     assert runs[0]["status"] == "failed"

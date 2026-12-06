@@ -1,8 +1,8 @@
 "use client";
 
 import { Download } from "lucide-react";
-import { use, useState } from "react";
-import { api, runRecoveryJob, ApiError, downloadFile, useApi, type CaseDetail, type Graph, type Installment } from "@/lib/api";
+import { use, useEffect, useState } from "react";
+import { api, useRecoveryJob, ApiError, downloadFile, useApi, type CaseDetail, type Graph, type Installment } from "@/lib/api";
 import { date, inr } from "@/lib/format";
 import { Button, Card, Empty, ErrorState, Field, Input, Modal, Notice, PageHeader, Skeleton, StatusBadge, Tabs, Textarea } from "@/components/ui";
 import { BuyerCard, EvidenceGraph, MessageThread, PlanView, Timeline } from "@/components/domain";
@@ -10,10 +10,37 @@ import { ApprovalCard } from "@/components/approval-card";
 
 export default function CaseWorkspace({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
+  return <CaseWorkspaceContent key={id} id={id} />;
+}
+
+type RecoveryResult = { reminder: { status: string; rule?: string } | null; mode: string; in_progress?: boolean };
+
+function recoveryOutcome(result: RecoveryResult) {
+  if (result.in_progress) return "A recovery review is already running.";
+  const reminder = result.reminder;
+  const modes: Record<string, string> = {
+    llm_supervised: "LLM supervised", deterministic: "Deterministic", deterministic_fallback: "Deterministic fallback",
+  };
+  const outcomes: Record<string, string> = {
+    simulated: "Reminder recorded on the simulated channel.",
+    case_on_hold: "The case is closed or waiting on a decision.",
+    not_overdue: "The invoice is current.",
+    already_sent: "An initial reminder is already on record.",
+    blocked: `Reminder blocked by policy (${reminder?.rule ?? "unknown rule"}).`,
+  };
+  return `Recovery review complete (${modes[result.mode]}). ${reminder ? outcomes[reminder.status] ?? "" : ""}`;
+}
+
+function CaseWorkspaceContent({ id }: { id: string }) {
   const { data, error, loading, reload } = useApi<CaseDetail>(`/cases/${id}`);
   const graph = useApi<Graph>(`/cases/${id}/graph`);
   const [tab, setTab] = useState("plan");
-  const [phase, setPhase] = useState("");
+  const recovery = useRecoveryJob<RecoveryResult>(`/cases/${id}/run`);
+  const recoveryResult = recovery.job?.result;
+  const reloadGraph = graph.reload;
+  useEffect(() => {
+    if (recoveryResult) { void reload(); void reloadGraph(); }
+  }, [recoveryResult, reload, reloadGraph]);
   const [busy, setBusy] = useState("");
   const [note, setNote] = useState<{ tone: "good" | "bad" | "warn"; text: string } | null>(null);
   const [reply, setReply] = useState("");
@@ -44,28 +71,18 @@ export default function CaseWorkspace({ params }: { params: Promise<{ id: string
       <PageHeader title={c.title} sub={`Invoice ${inv.invoice_number} · due ${date(inv.due_date)} · ${inv.days_overdue} days overdue`}
         actions={<>
           <StatusBadge status={c.status} />
-          <Button variant="primary" disabled={!!busy} loading={busy === "run"} onClick={() => act("run", async () => {
-            setPhase("Submitting recovery");
-            const result = await runRecoveryJob<{ reminder: { status: string; rule?: string } | null; mode: string; in_progress?: boolean }>(`/cases/${id}/run`, {}, setPhase);
-            if (result.in_progress) return "A recovery review is already running.";
-            const reminder = result.reminder;
-            const modes: Record<string, string> = {
-              llm_supervised: "LLM supervised", deterministic: "Deterministic", deterministic_fallback: "Deterministic fallback",
-            };
-            const outcomes: Record<string, string> = {
-              simulated: "Reminder recorded on the simulated channel.",
-              case_on_hold: "The case is closed or waiting on a decision.",
-              not_overdue: "The invoice is current.",
-              already_sent: "An initial reminder is already on record.",
-              blocked: `Reminder blocked by policy (${reminder?.rule ?? "unknown rule"}).`,
-            };
-            return `Recovery review complete (${modes[result.mode]}). ${reminder ? outcomes[reminder.status] ?? "" : ""}`;
-          })}>{busy === "run" ? phase : "Run recovery"}</Button>
+          <Button variant="primary" disabled={!!busy || !recovery.ready} loading={recovery.busy}
+            onClick={recovery.canReconnect ? recovery.reconnect : () => { setNote(null); void recovery.start(); }}>
+            {recovery.canReconnect ? "Reconnect to recovery" : "Run recovery"}
+          </Button>
           <Button loading={busy === "inv"} onClick={() => act("inv", async () => { const r = await api.post<{ risk: { band: string } }>(`/cases/${id}/investigate`); return `Investigation complete. Buyer risk: ${r.risk.band}.`; })}>Investigate buyer</Button>
           <Button loading={busy === "plan"} onClick={() => act("plan", async () => { await api.post(`/cases/${id}/plan`); return "Recovery plan updated."; })}>Re-plan</Button>
           <Button loading={busy === "rem"} onClick={() => act("rem", async () => { await api.post(`/cases/${id}/reminders`, { tone: inv.days_overdue > 45 ? "firm" : "courteous" }); return "Authorised reminder sent on the simulated channel."; })}>Send reminder</Button>
           <Button variant="primary" loading={busy === "rep"} onClick={() => act("rep", async () => { const r = await api.post<{ id: string }>(`/cases/${id}/reports`); await downloadFile(`/reports/${r.id}/download`, `dueszero-evidence-${id}.pdf`); return "Evidence report generated and downloaded."; })}><Download className="size-3.5" aria-hidden />Evidence report</Button>
         </>} />
+      {recovery.status && <p className="mb-2 text-[13px] text-muted" aria-live="polite">{recovery.status}</p>}
+      {recovery.error && <div className="mb-4"><Notice tone="bad">{recovery.error}</Notice></div>}
+      {recoveryResult && <div className="mb-4"><Notice tone="good">{recoveryOutcome(recoveryResult)}</Notice></div>}
       {note && <div className="mb-4"><Notice tone={note.tone}>{note.text}</Notice></div>}
       {pending.length > 0 && <div className="mb-4"><Notice tone="warn">{pending.length} decision(s) need your approval. Open the Approvals tab.</Notice></div>}
 

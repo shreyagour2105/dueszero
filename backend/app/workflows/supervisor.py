@@ -1,4 +1,5 @@
 """Model-directed case review with SQLite checkpoints between LangGraph steps."""
+import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 from typing import Literal, TypedDict
@@ -150,29 +151,42 @@ async def decide(state: State):
     return {"action": action, "basis": basis}
 
 
-async def execute(state: State):
-    import asyncio
-    from app.workflows.recovery import _investigate, _plan, _remind
-
+def _checkpoint(state: State, outcome: dict) -> dict:
     action = state["action"]
-    if action == "investigate":
-        outcome = await _investigate(state, allow_planned=True)
-    elif action == "plan":
-        replan = bool(state["result"].get("investigation")) and not state["result"].get("plan_after_investigation")
-        outcome = await asyncio.to_thread(_plan, state, force=replan)
-        if replan:
-            outcome["plan_after_investigation"] = True
-    else:
-        outcome = await asyncio.to_thread(_remind, state)
-        reminder = outcome["reminder"]
-        if reminder["status"] == "simulated":
-            from app.engine.recovery import notify_n8n
-            await notify_n8n(state["org_id"], state["case_id"], "reminder.sent", {"case_id": state["case_id"]})
     result = {**state["result"], **outcome}
     key = {"investigate": "investigation", "plan": "plan", "remind": "reminder"}[action]
     steps = [*state["steps"], {"action": action, "basis": state["basis"], "outcome": _summary(action, outcome.get(key) or {})}]
     store.recovery_runs.update(state["run_id"], state["org_id"], {"result": result, "steps": steps})
     return {"result": result, "steps": steps}
+
+
+def _apply_and_checkpoint(state: State) -> dict:
+    from app.workflows.recovery import _plan, _remind
+
+    with store.atomic():
+        if state["action"] == "plan":
+            replan = bool(state["result"].get("investigation")) and not state["result"].get("plan_after_investigation")
+            outcome = _plan(state, force=replan)
+            if replan:
+                outcome["plan_after_investigation"] = True
+        else:
+            outcome = _remind(state)
+        return _checkpoint(state, outcome)
+
+
+async def execute(state: State):
+    from app.workflows.recovery import _investigate, notify_n8n
+
+    if state["action"] == "investigate":
+        outcome = await _investigate(state, allow_planned=True)
+        return _checkpoint(state, outcome)
+
+    checkpoint = await asyncio.to_thread(_apply_and_checkpoint, state)
+    reminder = checkpoint["result"].get("reminder")
+    if state["action"] == "remind" and reminder["status"] == "simulated":
+        # Commit before delivery. A restart cannot repeat this side effect.
+        await notify_n8n(state["org_id"], state["case_id"], "reminder.sent", {"case_id": state["case_id"]})
+    return checkpoint
 
 
 _graph = StateGraph(State)
@@ -185,17 +199,24 @@ _graph.add_edge("execute", "decide")
 workflow = _graph.compile()
 
 
-async def run(org: str, case_id: str, *, resume: bool = False) -> dict:
+async def run(org: str, case_id: str, *, resume: bool = False, job_id: str | None = None) -> dict:
     with store.atomic():
-        pending = store.recovery_runs.list(org, case_id=case_id, status="running")
+        runs = store.recovery_runs.list(org, case_id=case_id)
+        attached = next((row for row in reversed(runs) if job_id and row.get("job_id") == job_id), None)
+        if attached and attached["status"] in {"completed", "fallback"}:
+            return {**attached["result"], "run_id": attached["id"],
+                    "mode": "llm_supervised" if attached["status"] == "completed" else "deterministic_fallback"}
+        pending = [row for row in runs if row["status"] == "running" and row.get("job_id") is None]
+        if attached:
+            pending = [attached]
         if pending:
             run = pending[-1]
             age = datetime.now(timezone.utc) - datetime.fromisoformat(run.get("updated_at", run["created_at"]))
             if not resume and age < timedelta(minutes=3):
                 return {"run_id": run["id"], "mode": "llm_supervised", "in_progress": True, **run["result"]}
-            store.recovery_runs.update(run["id"], org, {"status": "running"})
+            store.recovery_runs.update(run["id"], org, {"status": "running", "job_id": job_id})
         else:
-            run = store.recovery_runs.insert(org, {"case_id": case_id, "status": "running", "steps": [],
+            run = store.recovery_runs.insert(org, {"case_id": case_id, "job_id": job_id, "status": "running", "steps": [],
                                                    "result": {"investigation": None, "plan": None, "reminder": None}})
     result = await workflow.ainvoke({
         "org_id": org, "case_id": case_id, "run_id": run["id"], "result": run["result"],

@@ -85,12 +85,16 @@ def public_user(u: Dict[str, Any]) -> Dict[str, Any]:
     return {"id": u["id"], "email": u["email"], "name": u["name"], "role": u["role"], "org_id": u["org_id"]}
 
 
-def current_user(authorization: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+def current_claims(authorization: Optional[str] = Header(default=None)) -> Dict[str, Any]:
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="authentication required")
     data = read_token(authorization.split(" ", 1)[1])
     if not data:
         raise HTTPException(status_code=401, detail="invalid or expired token")
+    return data
+
+
+def current_user(data=Depends(current_claims)) -> Dict[str, Any]:
     user = store.users.get(data["sub"], data["org"])
     if not user:
         raise HTTPException(status_code=401, detail="user no longer exists")

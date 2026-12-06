@@ -7,8 +7,10 @@ not left to callers.
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -29,6 +31,11 @@ RECEIPTS_TABLE = "n8n_receipts"
 
 _lock = threading.RLock()
 _conn: sqlite3.Connection | RemoteConnection | None = None
+_poll_lock = threading.Lock()
+_poll_conn: sqlite3.Connection | RemoteConnection | None = None
+_poll_path: str | None = None
+_poll_remote = False
+LOG = logging.getLogger("uvicorn.error")
 
 
 class StoreBusy(RuntimeError):
@@ -54,6 +61,7 @@ def atomic():
         if db.in_transaction:
             yield
             return
+        started = time.monotonic()
         db.execute("BEGIN IMMEDIATE")
         try:
             yield
@@ -62,6 +70,10 @@ def atomic():
             if db.in_transaction:
                 db.rollback()
             raise
+        finally:
+            elapsed = time.monotonic() - started
+            if elapsed > 1:
+                LOG.info("Database write transaction took %.2fs", elapsed)
 
 
 @contextmanager
@@ -96,7 +108,7 @@ def new_id() -> str:
 
 def init(path: Optional[str] = None) -> None:
     """Open the configured database, or an explicitly supplied SQLite file."""
-    global _conn
+    global _conn, _poll_remote, _poll_path
     with serialized():
         close()
         remote = path is None and settings.DATABASE_BACKEND == "turso"
@@ -137,12 +149,20 @@ def init(path: Optional[str] = None) -> None:
         except BaseException:
             connection.close()
             raise
-        _conn = connection
+        with _poll_lock:
+            _conn = connection
+            _poll_remote = remote
+            _poll_path = None if remote or local_path == ":memory:" else local_path
 
 
 def close() -> None:
-    global _conn
-    with serialized():
+    global _conn, _poll_conn, _poll_path, _poll_remote
+    with serialized(), _poll_lock:
+        if _poll_conn is not None:
+            _poll_conn.close()
+            _poll_conn = None
+        _poll_path = None
+        _poll_remote = False
         if _conn is not None:
             connection, _conn = _conn, None
             connection.close()
@@ -277,3 +297,32 @@ def find_jobs(statuses: tuple[str, ...], *, org: str | None = None, kind: str | 
         params.append(limit)
     with serialized():
         return [json.loads(row[0]) for row in _db().execute(sql, params).fetchall()]
+
+
+def poll_job(user_id: str, org: str, job_id: str) -> tuple[bool, dict | None]:
+    """Authenticate and read a committed job snapshot outside the writer lock."""
+    global _poll_conn
+    query = (
+        f"SELECT j.data FROM {users.name} u LEFT JOIN {jobs.name} j ON j.id = ? AND j.org_id = u.org_id "
+        "WHERE u.id = ? AND u.org_id = ?"
+    )
+    if not _poll_lock.acquire(timeout=2):
+        raise StoreBusy("Timed out waiting for the polling connection")
+    try:
+        if _poll_conn is None:
+            if _poll_remote:
+                from app.integrations import turso
+
+                _poll_conn = turso.connect()
+            elif _poll_path is not None:
+                uri = Path(_poll_path).resolve().as_uri() + "?mode=ro"
+                _poll_conn = sqlite3.connect(uri, uri=True, check_same_thread=False, timeout=2)
+        if _poll_conn is not None:
+            row = _poll_conn.execute(query, (job_id, user_id, org)).fetchone()
+            return (row is not None, json.loads(row[0]) if row and row[0] else None)
+    finally:
+        _poll_lock.release()
+    # In-memory SQLite databases have no separate reader connection.
+    with serialized():
+        row = _db().execute(query, (job_id, user_id, org)).fetchone()
+    return (row is not None, json.loads(row[0]) if row and row[0] else None)

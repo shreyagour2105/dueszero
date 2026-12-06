@@ -42,26 +42,6 @@ function detailMessage(detail: unknown): { message: string; rule?: string } {
 
 const REQUEST_TIMEOUT_MS = 18_000;
 
-async function unavailableMessage(): Promise<string> {
-  const url = API_BASE.replace(/\/api\/v1$/, "") + "/health";
-  try {
-    const health = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(3000) });
-    if (health.ok) {
-      const status = await health.json();
-      if (status.storage_ready === false) return "The API is starting and waiting for its database. Try again shortly.";
-      return "The API is reachable, but this request failed. Check your connection and try again.";
-    }
-    return "The API is temporarily unavailable. If it is waking up, try again shortly.";
-  } catch {
-    try {
-      await fetch(url, { mode: "no-cors", cache: "no-store", signal: AbortSignal.timeout(3000) });
-      return "The API host responded, but the browser could not read the response. A gateway or CORS error may be blocking access.";
-    } catch {
-      return "The API host did not respond. Render may be waking the backend. Try again shortly.";
-    }
-  }
-}
-
 async function send(path: string, init: RequestInit & { json?: unknown } = {}): Promise<Response> {
   const headers = new Headers(init.headers);
   const token = session.token();
@@ -79,11 +59,11 @@ async function send(path: string, init: RequestInit & { json?: unknown } = {}): 
     try {
       res = await fetch(API_BASE + path, { ...init, headers, body, signal });
     } catch {
-      if (init.signal?.aborted) throw new ApiError(0, "The API request timed out.");
+      if (init.signal?.aborted) throw init.signal.reason;
       if (!retryRead || attempt !== 0) {
         throw new ApiError(0, timeout.aborted
           ? "The API did not respond in time. The database may be busy or the backend may be waking up."
-          : await unavailableMessage());
+          : "A network error prevented the browser from reading the API response.");
       }
       await new Promise(resolve => setTimeout(resolve, 1200));
       continue;
@@ -100,7 +80,9 @@ async function send(path: string, init: RequestInit & { json?: unknown } = {}): 
     let detail: unknown;
     try { detail = (await res.json()).detail; } catch { /* gateway returned a non-JSON body */ }
     if (detail === undefined && [502, 503, 504].includes(res.status)) {
-      detail = "The API is temporarily unavailable. If it is waking up, try again shortly.";
+      detail = res.status === 502
+        ? "The gateway returned HTTP 502. The server may be restarting."
+        : `The service returned HTTP ${res.status}. Try again shortly.`;
     }
     const { message, rule } = detailMessage(detail ?? (res.statusText || `HTTP ${res.status}`));
     throw new ApiError(res.status, message, rule);
@@ -195,38 +177,124 @@ export type Automation = { id: string; name: string; event: string; enabled: boo
 export type Integration = { name: string; key: string; configured: boolean; status: "verified" | "configured" | "unavailable" | "simulated"; purpose: string; last_call: { at: string; status: string; summary: string } | null };
 export type AgentInfo = { name: string; tools: { name: string; risk: string; mutates: boolean; description: string }[]; calls: number; ok: number; blocked: number; needs_approval: number; errors: number };
 export type EvalRun = { id: string; created_at: string; passed: number; total: number; suites: Record<string, { passed: number; total: number; cases: { name: string; pass: boolean; detail?: string }[] }> };
-export type DemoResult = { case_id: string; invoice_id: string; report_id: string; verified: boolean; awaiting_approval: string | null; steps: { step: number; name: string; ok: boolean; summary: string }[] };
+export type DemoResult = { mode?: "synthetic" | "live"; case_id: string; invoice_id: string; report_id: string; verified: boolean; awaiting_approval: string | null; steps: { step: number; name: string; ok: boolean; summary: string }[] };
 export type ReportRec = { id: string; case_id: string; title: string; sha256: string; bytes: number; created_at: string };
+
+type JobStatus = "queued" | "running" | "retrying" | "interrupted" | "completed" | "failed";
 
 type RecoveryJob<T> = {
   id: string;
-  status: "queued" | "running" | "completed" | "failed";
+  status: JobStatus;
   phase: string;
   result: T | null;
   error: string | null;
+  error_code?: string | null;
 };
 
-export async function runRecoveryJob<T>(path: string, input: unknown, progress: (phase: string) => void): Promise<T> {
-  let job = await api.post<RecoveryJob<T>>(path, input);
-  let unavailable = 0;
-  while (job.status === "queued" || job.status === "running") {
-    progress(job.phase);
-    await new Promise(resolve => setTimeout(resolve, 1500));
+const TRANSIENT_POLL_STATUSES = [0, 429, 500, 502, 503, 504];
+const MAX_POLL_RETRIES = 5;
+
+function waitToPoll(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    signal.throwIfAborted();
+    function abort() {
+      clearTimeout(timer);
+      reject(signal.reason);
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", abort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", abort, { once: true });
+  });
+}
+
+export function useRecoveryJob<T>(path: string) {
+  const [job, setJob] = useState<RecoveryJob<T> | null>(null);
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+  const [canReconnect, setCanReconnect] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [ready, setReady] = useState(false);
+  const controller = useRef<AbortController | null>(null);
+
+  const track = useCallback(async (input?: { body: unknown }) => {
+    if (controller.current) return;
+    const user = session.user();
+    if (!user) return;
+    const key = `dz_recovery:${user.org_id}:${user.id}:${path}`;
+    let id = input ? null : localStorage.getItem(key);
+    if (!input && !id) return;
+
+    const active = new AbortController();
+    const { signal } = active;
+    controller.current = active;
+    setBusy(true);
+    setError("");
+    setCanReconnect(false);
+    if (input) setJob(null);
+    setMessage(input ? "Submitting recovery" : "Checking saved recovery job");
     try {
-      job = await request<RecoveryJob<T>>(`/recovery/jobs/${job.id}`, {
-        cache: "no-store",
-        signal: AbortSignal.timeout(10000),
-      });
-      unavailable = 0;
-    } catch (error) {
-      if (!(error instanceof ApiError) || (error.status > 0 && error.status < 500)) throw error;
-      if (++unavailable >= 5) {
-        throw new Error("Status is temporarily unavailable. Run recovery again to reconnect to an active job.");
+      if (input) {
+        const accepted = await request<RecoveryJob<T>>(path, { method: "POST", json: input.body, signal });
+        id = accepted.id;
+        localStorage.setItem(key, id);
+        setJob(accepted);
+      }
+      let failures = 0;
+      while (true) {
+        let current: RecoveryJob<T>;
+        try {
+          current = await request<RecoveryJob<T>>(`/recovery/jobs/${id}`, { cache: "no-store", signal });
+        } catch (pollError) {
+          if (!(pollError instanceof ApiError) || !TRANSIENT_POLL_STATUSES.includes(pollError.status)) throw pollError;
+          const reason = pollError.status === 0
+            ? "Network error while checking job status."
+            : `HTTP ${pollError.status} while checking job status.`;
+          if (failures >= MAX_POLL_RETRIES) {
+            setCanReconnect(true);
+            throw new Error(`${reason} Status checks paused. Reconnect to check the same job.`);
+          }
+          const delay = Math.min(1000 * 2 ** failures++, 8000);
+          setMessage(`Retrying · ${reason}`);
+          await waitToPoll(delay, signal);
+          continue;
+        }
+        failures = 0;
+        setJob(current);
+        setMessage("");
+        if (current.status === "completed" || current.status === "failed" || current.status === "interrupted") break;
+        await waitToPoll(1500, signal);
+      }
+    } catch (failure) {
+      if (signal.aborted) return;
+      if (failure instanceof ApiError && failure.status === 404 && id) localStorage.removeItem(key);
+      setMessage("");
+      setError((failure as Error).message);
+    } finally {
+      if (!signal.aborted) {
+        controller.current = null;
+        setBusy(false);
       }
     }
-  }
-  if (job.status === "failed" || job.result === null) {
-    throw new Error(job.error || "Recovery finished without a result.");
-  }
-  return job.result;
+  }, [path]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      void track();
+      setReady(true);
+    }, 0);
+    return () => {
+      clearTimeout(timer);
+      controller.current?.abort();
+      controller.current = null;
+    };
+  }, [track]);
+
+  const label = job?.status === "completed" ? "Completed"
+    : job && `${job.status.charAt(0).toUpperCase() + job.status.slice(1)} · ${job.phase}`;
+  return {
+    job, busy, ready, canReconnect, error: error || job?.error, status: message || label,
+    start: (body: unknown = {}) => track({ body }), reconnect: () => track(),
+  };
 }

@@ -95,7 +95,7 @@ _graph.add_edge("remind", END)
 workflow = _graph.compile()
 
 
-async def run(org: str, case_id: str, *, resume: bool = False) -> dict[str, Any]:
+async def run(org: str, case_id: str, *, resume: bool = False, job_id: str | None = None) -> dict[str, Any]:
     from app.workflows import supervisor
 
     mode = supervisor.mode()
@@ -103,7 +103,7 @@ async def run(org: str, case_id: str, *, resume: bool = False) -> dict[str, Any]
         raise supervisor.ModelUnavailable("Required model is not configured. Check provider, model, endpoint and API key.")
     model_result = {}
     if mode == "llm_supervised":
-        model_result = await supervisor.run(org, case_id, resume=resume)
+        model_result = await supervisor.run(org, case_id, resume=resume, job_id=job_id)
         mode = model_result["mode"]
         if mode == "llm_supervised":
             return model_result
@@ -124,7 +124,7 @@ async def review_due_cases(enqueue=None) -> None:
             continue
         org = workspace["org_id"]
         for case in store.cases.list(org):
-            if case["status"] in {"closed", "disputed", "awaiting_approval", "settlement_agreed"}:
+            if case.get("demo_mode") or case["status"] in {"closed", "disputed", "awaiting_approval", "settlement_agreed"}:
                 continue
             invoice = store.invoices.get(case["invoice_id"], org)
             if not invoice or _closed(case, invoice) or not invoice_view(invoice)["days_overdue"]:
