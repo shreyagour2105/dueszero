@@ -71,7 +71,7 @@ async def test_n8n_acknowledges_signed_smoke_event():
         assert conflicting.status_code == 409
 
 
-async def test_model_returns_structured_tool_call(db, monkeypatch, no_network):
+async def test_model_returns_structured_tool_call(db, monkeypatch, fake_buyer_providers):
     from app import store
     from app.core.config import settings
     from app.engine.recovery import PlanningAgent, ReconciliationAgent, org_settings
@@ -82,6 +82,7 @@ async def test_model_returns_structured_tool_call(db, monkeypatch, no_network):
             pytest.fail("Live model required. Configure provider, API key, model and any required base URL.")
         pytest.skip("requires configured tool-calling model")
 
+    monkeypatch.setattr(settings, "N8N_BASE_URL", None)
     monkeypatch.setattr(settings, "RECOVERY_MODEL_REQUIRED", True)
     org = store.new_id()
     invoice = ReconciliationAgent.create_invoice(org, {

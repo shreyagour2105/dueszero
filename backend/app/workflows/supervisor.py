@@ -12,6 +12,7 @@ GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 
 from app import store
 from app.core.config import settings
+from app.integrations.provider_request import post
 from app.engine.recovery import invoice_view, log_event, org_settings
 
 Action = Literal["investigate", "plan", "remind", "finish"]
@@ -72,8 +73,8 @@ async def choose(facts: dict, available: list[str]) -> tuple[Action, str]:
         for name in available
     ]
     async with httpx.AsyncClient(timeout=settings.RECOVERY_MODEL_TIMEOUT) as client:
-        response = await client.post(
-            f"{base_url.rstrip('/')}/chat/completions",
+        response = await post(
+            client, f"{base_url.rstrip('/')}/chat/completions", budget=min(settings.RECOVERY_MODEL_TIMEOUT, 15),
             headers={"Authorization": f"Bearer {key}"},
             json={
                 "model": settings.LANGGRAPH_MODEL,
@@ -138,7 +139,7 @@ async def decide(state: State):
     }
     try:
         action, basis = await choose(facts, available)
-    except (httpx.HTTPError, ValueError, TypeError, KeyError, IndexError) as exc:
+    except (httpx.HTTPError, TimeoutError, ValueError, TypeError, KeyError, IndexError) as exc:
         status = f"HTTP {exc.response.status_code}" if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
         outcome = "Required model stopped the review." if settings.RECOVERY_MODEL_REQUIRED else "Deterministic fallback selected."
         log_event(org, case["id"], "supervisor", "choose_recovery_action", "error",
@@ -184,13 +185,13 @@ _graph.add_edge("execute", "decide")
 workflow = _graph.compile()
 
 
-async def run(org: str, case_id: str) -> dict:
+async def run(org: str, case_id: str, *, resume: bool = False) -> dict:
     with store.atomic():
         pending = store.recovery_runs.list(org, case_id=case_id, status="running")
         if pending:
             run = pending[-1]
             age = datetime.now(timezone.utc) - datetime.fromisoformat(run.get("updated_at", run["created_at"]))
-            if age < timedelta(minutes=3):
+            if not resume and age < timedelta(minutes=3):
                 return {"run_id": run["id"], "mode": "llm_supervised", "in_progress": True, **run["result"]}
             store.recovery_runs.update(run["id"], org, {"status": "running"})
         else:

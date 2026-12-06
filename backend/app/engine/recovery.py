@@ -295,76 +295,82 @@ class InvestigationAgent:
         links = [{"to": inv_ev["id"], "relation": "about"}] if inv_ev else []
         result: Dict[str, Any] = {"crustdata": None, "olostep": None, "risk": None}
         cd, ol = get_crustdata_client(), OlostepClient()
-        website = None
+        async def verify_company():
+            website = None
+            # --- Crustdata: company verification
+            if not cd.configured:
+                log_event(org, case["id"], "investigation", "crustdata_company_enrich", "blocked",
+                          "Crustdata not configured (CRUSTDATA_API_KEY missing)", {}, "low", "integration_unconfigured")
+                result["crustdata"] = {"status": "not_configured"}
+            else:
+                try:
+                    r = await arun_tool(org, case["id"], "crustdata_company_enrich", PolicyContext(),
+                                        lambda: cd.enrich_company(domain=buyer.get("domain"), name=None if buyer.get("domain") else buyer["name"]),
+                                        lambda r: "Crustdata lookup completed",
+                                        lambda r: {"credits_used": r.get("credits_used")})
+                    matches = (r["data"][0].get("matches") if r["data"] else []) or []
+                    if matches:
+                        cdata = matches[0]["company_data"]
+                        bi = cdata.get("basic_info", {})
+                        website = bi.get("website")
+                        verification = {"status": "verified", "matched_name": bi.get("name"), "domain": bi.get("primary_domain"),
+                                        "confidence": matches[0].get("confidence_score"), "website": website,
+                                        "linkedin": bi.get("professional_network_url"),
+                                        "year_founded": bi.get("year_founded"),
+                                        "employee_count": bi.get("employee_count_range") or bi.get("employee_count"),
+                                        "description": (bi.get("description") or "")[:300]}
+                        result["crustdata"] = verification
+                        store.buyers.update(buyer["id"], org, {"verification": verification,
+                                                               "domain": buyer.get("domain") or bi.get("primary_domain")})
+                        add_evidence(org, case["id"], "company_verification", f"Crustdata: {bi.get('name')}", "crustdata",
+                                     verification, links, "verified")
+                        log_event(org, case["id"], "investigation", "crustdata_company_enrich", "ok",
+                                  f"Buyer matched to '{bi.get('name')}' ({bi.get('primary_domain')}) confidence {matches[0].get('confidence_score')}",
+                                  {"matched": True}, "low")
+                    else:
+                        result["crustdata"] = {"status": "no_match"}
+                        store.buyers.update(buyer["id"], org, {"verification": {"status": "no_match"}})
+                        add_evidence(org, case["id"], "company_verification", "Crustdata: no match", "crustdata",
+                                     {"queried": buyer.get("domain") or buyer["name"]}, links, "unverified")
+                except Denied:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    result["crustdata"] = {"status": "error", "error": redact(str(e))[:200]}
 
-        # --- Crustdata: company verification
-        if not cd.configured:
-            log_event(org, case["id"], "investigation", "crustdata_company_enrich", "blocked",
-                      "Crustdata not configured (CRUSTDATA_API_KEY missing)", {}, "low", "integration_unconfigured")
-            result["crustdata"] = {"status": "not_configured"}
-        else:
-            try:
-                r = await arun_tool(org, case["id"], "crustdata_company_enrich", PolicyContext(),
-                                    lambda: cd.enrich_company(domain=buyer.get("domain"), name=None if buyer.get("domain") else buyer["name"]),
-                                    lambda r: "Crustdata lookup completed",
-                                    lambda r: {"credits_used": r.get("credits_used")})
-                matches = (r["data"][0].get("matches") if r["data"] else []) or []
-                if matches:
-                    cdata = matches[0]["company_data"]
-                    bi = cdata.get("basic_info", {})
-                    website = bi.get("website")
-                    verification = {"status": "verified", "matched_name": bi.get("name"), "domain": bi.get("primary_domain"),
-                                    "confidence": matches[0].get("confidence_score"), "website": website,
-                                    "linkedin": bi.get("professional_network_url"),
-                                    "year_founded": bi.get("year_founded"),
-                                    "employee_count": bi.get("employee_count_range") or bi.get("employee_count"),
-                                    "description": (bi.get("description") or "")[:300]}
-                    result["crustdata"] = verification
-                    store.buyers.update(buyer["id"], org, {"verification": verification,
-                                                           "domain": buyer.get("domain") or bi.get("primary_domain")})
-                    add_evidence(org, case["id"], "company_verification", f"Crustdata: {bi.get('name')}", "crustdata",
-                                 verification, links, "verified")
-                    log_event(org, case["id"], "investigation", "crustdata_company_enrich", "ok",
-                              f"Buyer matched to '{bi.get('name')}' ({bi.get('primary_domain')}) confidence {matches[0].get('confidence_score')}",
-                              {"matched": True}, "low")
-                else:
-                    result["crustdata"] = {"status": "no_match"}
-                    store.buyers.update(buyer["id"], org, {"verification": {"status": "no_match"}})
-                    add_evidence(org, case["id"], "company_verification", "Crustdata: no match", "crustdata",
-                                 {"queried": buyer.get("domain") or buyer["name"]}, links, "unverified")
-            except Denied:
-                raise
-            except Exception as e:  # noqa: BLE001
-                result["crustdata"] = {"status": "error", "error": redact(str(e))[:200]}
+            return website
 
-        # --- Olostep: public evidence
-        shorteners = {"bit.ly", "t.co", "lnkd.in", "goo.gl", "tinyurl.com"}
-        if website and urlsplit(website).hostname in shorteners and buyer.get("domain"):
-            target = f"https://{buyer['domain']}"
+        async def scrape_evidence(target):
+            if not ol.configured:
+                log_event(org, case["id"], "investigation", "olostep_scrape", "blocked",
+                          "Olostep not configured (OLOSTEP_API_KEY missing); public evidence retrieval skipped", {}, "low",
+                          "integration_unconfigured")
+                result["olostep"] = {"status": "not_configured"}
+            elif not target:
+                result["olostep"] = {"status": "no_target"}
+            else:
+                try:
+                    r = await arun_tool(
+                        org, case["id"], "olostep_scrape", PolicyContext(),
+                        lambda: ol.scrape(target),
+                        lambda r: f"Retrieved public page '{r.get('page_title') or target}' ({len(r['markdown'])} chars)",
+                        lambda r: {"url": r["url"], "scrape_id": r.get("scrape_id")},
+                    )
+                    result["olostep"] = {"status": "ok", "url": target, "title": r.get("page_title")}
+                    add_evidence(org, case["id"], "public_evidence", r.get("page_title") or target, "olostep",
+                                 {"url": target, "excerpt": r["markdown"][:500]}, links, "verified")
+                except Denied:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    result["olostep"] = {"status": "error", "error": redact(str(e))[:200]}
+
+        domain = buyer.get("domain")
+        if domain:
+            # An explicit invoice domain is independent of the company lookup.
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(verify_company())
+                tasks.create_task(scrape_evidence(f"https://{domain}"))
         else:
-            target = website or (f"https://{buyer['domain']}" if buyer.get("domain") else None)
-        if not ol.configured:
-            log_event(org, case["id"], "investigation", "olostep_scrape", "blocked",
-                      "Olostep not configured (OLOSTEP_API_KEY missing); public evidence retrieval skipped", {}, "low",
-                      "integration_unconfigured")
-            result["olostep"] = {"status": "not_configured"}
-        elif not target:
-            result["olostep"] = {"status": "no_target"}
-        else:
-            try:
-                r = await arun_tool(
-                    org, case["id"], "olostep_scrape", PolicyContext(),
-                    lambda: asyncio.wait_for(ol.scrape(target), timeout=min(settings.OLOSTEP_TIMEOUT, 12)),
-                    lambda r: f"Retrieved public page '{r.get('page_title') or target}' ({len(r['markdown'])} chars)",
-                    lambda r: {"url": r["url"], "scrape_id": r.get("scrape_id")},
-                )
-                result["olostep"] = {"status": "ok", "url": target, "title": r.get("page_title")}
-                add_evidence(org, case["id"], "public_evidence", r.get("page_title") or target, "olostep",
-                             {"url": target, "excerpt": r["markdown"][:500]}, links, "verified")
-            except Denied:
-                raise
-            except Exception as e:  # noqa: BLE001
-                result["olostep"] = {"status": "error", "error": redact(str(e))[:200]}
+            await scrape_evidence(await verify_company())
 
         # --- Risk heuristics from facts actually gathered
         v = result["crustdata"] or {}

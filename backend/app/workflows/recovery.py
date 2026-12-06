@@ -95,7 +95,7 @@ _graph.add_edge("remind", END)
 workflow = _graph.compile()
 
 
-async def run(org: str, case_id: str) -> dict[str, Any]:
+async def run(org: str, case_id: str, *, resume: bool = False) -> dict[str, Any]:
     from app.workflows import supervisor
 
     mode = supervisor.mode()
@@ -103,7 +103,7 @@ async def run(org: str, case_id: str) -> dict[str, Any]:
         raise supervisor.ModelUnavailable("Required model is not configured. Check provider, model, endpoint and API key.")
     model_result = {}
     if mode == "llm_supervised":
-        model_result = await supervisor.run(org, case_id)
+        model_result = await supervisor.run(org, case_id, resume=resume)
         mode = model_result["mode"]
         if mode == "llm_supervised":
             return model_result
@@ -118,7 +118,7 @@ async def run(org: str, case_id: str) -> dict[str, Any]:
                               ("investigation", "plan", "reminder")}, "mode": mode}
 
 
-async def review_due_cases() -> None:
+async def review_due_cases(enqueue=None) -> None:
     for workspace in store.settings_t.list(None, autonomous_recovery_enabled=True):
         if not workspace.get("reminders_authorised"):
             continue
@@ -133,15 +133,18 @@ async def review_due_cases() -> None:
             if reminders and not _follow_up_due(org, case, reminders):
                 continue
             try:
-                await run(org, case["id"])
+                if enqueue is None:
+                    await run(org, case["id"])
+                else:
+                    enqueue(org, "case", case_id=case["id"])
             except Exception:
                 logging.getLogger(__name__).exception("Scheduled recovery failed for case %s", case["id"])
 
 
-async def run_scheduler(interval_seconds: int) -> None:
+async def run_scheduler(interval_seconds: int, enqueue) -> None:
     while True:
         try:
-            await review_due_cases()
+            await review_due_cases(enqueue)
         except Exception:
             logging.getLogger(__name__).exception("Scheduled recovery review failed")
         await asyncio.sleep(interval_seconds)

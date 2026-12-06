@@ -171,22 +171,21 @@ def render_pdf(data: Dict[str, Any]) -> bytes:
     return doc.tobytes()
 
 
+MAX_PDF_BYTES = 1024 * 1024
+
+
 def create(org: str, case_id: str) -> Dict[str, Any]:
+    from app.engine.recovery import Invalid
+
     data = build_report_data(org, case_id)
     pdf = render_pdf(data)
+    if len(pdf) > MAX_PDF_BYTES:
+        raise Invalid("Evidence PDF exceeds the 1 MiB storage limit.")
     digest = hashlib.sha256(pdf).hexdigest()
-    from pathlib import Path
-    from app.core.config import settings
-    folder = Path(settings.DATABASE_PATH).parent / "reports" if settings.DATABASE_PATH != ":memory:" else Path("/tmp/dueszero_reports")
-    folder.mkdir(parents=True, exist_ok=True)
-    report_id = store.new_id()
-    path = folder.resolve() / f"{report_id}.pdf"
-    try:
-        path.write_bytes(pdf)
-        return store.reports.insert(org, {
-            "case_id": case_id, "title": data["case"]["title"], "sha256": digest, "bytes": len(pdf),
-            "json": json.dumps(data, default=str), "path": str(path),
-        }, id=report_id)
-    except Exception:
-        path.unlink(missing_ok=True)
-        raise
+    with store.atomic():
+        report = store.reports.insert(org, {
+            "case_id": case_id, "title": data["case"]["title"], "sha256": digest,
+            "bytes": len(pdf), "json": json.dumps(data, default=str),
+        })
+        store.put_pdf(report["id"], org, pdf)
+    return report

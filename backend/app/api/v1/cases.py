@@ -1,14 +1,15 @@
+import hashlib
 from datetime import date
 from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from app import store
 from app.engine import auth, report
-from app.workflows import recovery as recovery_workflow
+from app.workflows import jobs
 from app.engine.recovery import (CommunicationAgent, ComplianceAgent, Denied, Invalid, InvestigationAgent, NegotiationAgent,
                                  PlanningAgent, invoice_view, notify_n8n)
 
@@ -74,10 +75,10 @@ def evidence_graph(case_id: str, user=auth.CurrentUser):
     return {"nodes": nodes, "edges": edges}
 
 
-@router.post("/cases/{case_id}/run")
-async def run_recovery(case_id: str, user=auth.CurrentUser):
+@router.post("/cases/{case_id}/run", status_code=202)
+def run_recovery(case_id: str, user=auth.CurrentUser):
     _case(user, case_id)
-    return await recovery_workflow.run(user["org_id"], case_id)
+    return jobs.public(jobs.enqueue(user["org_id"], "case", case_id=case_id))
 
 
 @router.post("/cases/{case_id}/investigate")
@@ -215,9 +216,22 @@ def list_reports(user=auth.CurrentUser):
 @router.get("/reports/{report_id}/download")
 def download(report_id: str, user=auth.CurrentUser):
     r = store.reports.get(report_id, user["org_id"])
-    if not r or not r.get("path") or not Path(r["path"]).is_file():
+    if r is None:
         raise HTTPException(status_code=404, detail="report not found")
-    return FileResponse(r["path"], media_type="application/pdf", filename=f"dueszero-evidence-{r['case_id']}.pdf")
+    pdf = store.get_pdf(report_id, user["org_id"])
+    legacy_file = Path(r["path"]) if r.get("path") else None
+    if pdf is None and legacy_file:
+        try:
+            pdf = legacy_file.read_bytes()
+        except FileNotFoundError:
+            pass
+    if pdf is None:
+        raise HTTPException(status_code=404, detail="PDF unavailable. Generate a new evidence report.")
+    if hashlib.sha256(pdf).hexdigest() != r["sha256"]:
+        raise HTTPException(status_code=500, detail="Evidence PDF integrity verification failed.")
+    return Response(pdf, media_type="application/pdf", headers={
+        "Content-Disposition": f'attachment; filename="dueszero-evidence-{r["case_id"]}.pdf"',
+    })
 
 
 @router.get("/reports/{report_id}/data")

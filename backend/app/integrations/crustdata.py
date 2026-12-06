@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional
 import httpx
 
 from app.core.config import settings
+from app.integrations.provider_request import post
 
 
 class CrustdataClient:
@@ -46,7 +47,8 @@ class CrustdataClient:
                              fields: Optional[List[str]] = None) -> Dict[str, Any]:
         body = self._enrichment_payload(domain, name, fields)
         async with httpx.AsyncClient(timeout=settings.CRUSTDATA_TIMEOUT) as client:
-            response = await client.post(f"{self.base_url}/company/enrich", headers=self._headers(), json=body)
+            response = await post(client, f"{self.base_url}/company/enrich",
+                                  budget=min(settings.CRUSTDATA_TIMEOUT, 12), headers=self._headers(), json=body)
         return self._company_result(response)
 
     def enrich_company_sync(self, *, name: Optional[str] = None, company_id: Optional[int] = None,

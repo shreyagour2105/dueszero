@@ -5,7 +5,7 @@ import pytest
 
 from app import store
 from app.core.config import settings
-from test_api import H, make_invoice
+from test_api import H, finish_job, make_invoice
 
 
 def _provider(monkeypatch, actions):
@@ -40,8 +40,7 @@ def test_model_selects_tools_and_replans_after_evidence(client, auth, no_network
     case_id = inv["case_id"]
     # The model can request investigation before or after planning.
     response = client.post(f"{H}/cases/{case_id}/run", headers=auth)
-    assert response.status_code == 200, response.text
-    result = response.json()
+    result = finish_job(client, auth, response)["result"]
     assert result["mode"] == "llm_supervised"
     assert result["reminder"] is None
     assert result["plan"]["buyer_verification"] == "verified"
@@ -54,7 +53,7 @@ def test_model_selects_tools_and_replans_after_evidence(client, auth, no_network
 def test_unregistered_model_tool_runs_fallback_without_financial_mutation(client, auth, no_network, monkeypatch):
     _provider(monkeypatch, iter([("record_payment", "overdue")]))
     inv = make_invoice(client, auth)
-    result = client.post(f"{H}/cases/{inv['case_id']}/run", headers=auth).json()
+    result = finish_job(client, auth, client.post(f"{H}/cases/{inv['case_id']}/run", headers=auth))["result"]
     assert result["mode"] == "deterministic_fallback"
     assert result["reminder"]["status"] == "simulated"
     assert client.get(f"{H}/invoices/{inv['id']}", headers=auth).json()["outstanding"] == inv["outstanding"]
@@ -73,7 +72,7 @@ def test_supervisor_resumes_persisted_checkpoint(client, auth, no_network, monke
         "result": {"investigation": {"crustdata": {"status": "verified"}}, "plan": None, "reminder": None},
     })
     store.init()
-    result = client.post(f"{H}/cases/{invoice['case_id']}/run", headers=auth).json()
+    result = finish_job(client, auth, client.post(f"{H}/cases/{invoice['case_id']}/run", headers=auth))["result"]
     assert result["run_id"] == row["id"]
     assert seen[0]["outcomes"] == checkpoint
     assert store.recovery_runs.get(row["id"], invoice["org_id"])["status"] == "completed"
@@ -112,7 +111,8 @@ def test_required_model_refuses_fallback(client, auth, no_network, monkeypatch):
     inv = make_invoice(client, auth)
     path = f"{H}/cases/{inv['case_id']}"
     response = client.post(f"{path}/run", headers=auth)
-    assert response.status_code == 503
+    job = finish_job(client, auth, response)
+    assert job["status"] == "failed" and job["phase"] == "Model unavailable"
     assert client.get(path, headers=auth).json()["messages"] == []
     runs = store.recovery_runs.list(inv["org_id"], case_id=inv["case_id"])
     assert runs[0]["status"] == "failed"

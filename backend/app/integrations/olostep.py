@@ -7,6 +7,7 @@ import httpx
 from urllib.parse import urlsplit
 
 from app.core.config import settings
+from app.integrations.provider_request import post
 
 
 class OlostepClient:
@@ -25,7 +26,7 @@ class OlostepClient:
         if target.scheme not in {"http", "https"} or not target.hostname or target.username or target.password:
             raise ValueError("Olostep requires a public HTTP(S) URL without credentials")
         async with httpx.AsyncClient(timeout=settings.OLOSTEP_TIMEOUT) as c:
-            r = await c.post(f"{self.base_url}/v1/scrapes",
+            r = await post(c, f"{self.base_url}/v1/scrapes", budget=min(settings.OLOSTEP_TIMEOUT, 12),
                              headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
                              json={"url_to_scrape": url, "formats": ["markdown"]})
             r.raise_for_status()

@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 TABLES = [
     "users", "buyers", "invoices", "payments", "documents", "cases",
     "events", "messages", "approvals", "evidence", "automations",
-    "reports", "integration_log", "eval_runs", "settings", "recovery_runs",
+    "reports", "report_pdfs", "jobs", "integration_log", "eval_runs", "settings", "recovery_runs",
 ]
 RECEIPTS_TABLE = "n8n_receipts"
 
@@ -107,9 +107,11 @@ def init(path: Optional[str] = None) -> None:
             for table in TABLES:
                 connection.execute(
                     f"CREATE TABLE IF NOT EXISTS {table} (id TEXT PRIMARY KEY, org_id TEXT, "
-                    f"seq INTEGER, created_at TEXT, data TEXT NOT NULL)"
+                    f"seq INTEGER, created_at TEXT, data {'BLOB' if table == report_pdfs.name else 'TEXT'} NOT NULL)"
                 )
                 connection.execute(f"CREATE INDEX IF NOT EXISTS ix_{table}_org ON {table}(org_id)")
+            connection.execute(f"CREATE INDEX IF NOT EXISTS ix_{jobs.name}_queue "
+                               f"ON {jobs.name}(json_extract(data, '$.status'), seq)")
             connection.execute(
                 f"CREATE TABLE IF NOT EXISTS {RECEIPTS_TABLE} (event_id TEXT PRIMARY KEY, event TEXT NOT NULL, "
                 "digest TEXT NOT NULL, expires_at INTEGER NOT NULL)"
@@ -226,3 +228,36 @@ eval_runs = Table("eval_runs")
 settings_t = Table("settings")
 
 recovery_runs = Table("recovery_runs")
+
+jobs = Table("jobs")
+report_pdfs = Table("report_pdfs")
+
+
+def put_pdf(report_id: str, org: str, pdf: bytes) -> None:
+    with _lock:
+        _db().execute(f"INSERT INTO {report_pdfs.name}(id, org_id, data) VALUES (?, ?, ?)",
+                      (report_id, org, pdf))
+
+
+def get_pdf(report_id: str, org: str) -> bytes | None:
+    with _lock:
+        row = _db().execute(f"SELECT data FROM {report_pdfs.name} WHERE id=? AND org_id=?",
+                            (report_id, org)).fetchone()
+    return bytes(row[0]) if row else None
+
+
+
+def find_jobs(statuses: tuple[str, ...], *, org: str | None = None, kind: str | None = None,
+              case_id: str | None = None, limit: int | None = None) -> list[dict]:
+    placeholders = ",".join("?" for _ in statuses)
+    sql = f"SELECT data FROM {jobs.name} WHERE json_extract(data, '$.status') IN ({placeholders})"
+    params: list[Any] = list(statuses)
+    if org is not None:
+        sql += " AND org_id = ? AND json_extract(data, '$.kind') = ? AND json_extract(data, '$.case_id') IS ?"
+        params.extend((org, kind, case_id))
+    sql += " ORDER BY seq"
+    if limit is not None:
+        sql += " LIMIT ?"
+        params.append(limit)
+    with _lock:
+        return [json.loads(row[0]) for row in _db().execute(sql, params).fetchall()]

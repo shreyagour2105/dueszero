@@ -150,3 +150,36 @@ export type AgentInfo = { name: string; tools: { name: string; risk: string; mut
 export type EvalRun = { id: string; created_at: string; passed: number; total: number; suites: Record<string, { passed: number; total: number; cases: { name: string; pass: boolean; detail?: string }[] }> };
 export type DemoResult = { case_id: string; invoice_id: string; report_id: string; verified: boolean; awaiting_approval: string | null; steps: { step: number; name: string; ok: boolean; summary: string }[] };
 export type ReportRec = { id: string; case_id: string; title: string; sha256: string; bytes: number; created_at: string };
+
+type RecoveryJob<T> = {
+  id: string;
+  status: "queued" | "running" | "completed" | "failed";
+  phase: string;
+  result: T | null;
+  error: string | null;
+};
+
+export async function runRecoveryJob<T>(path: string, input: unknown, progress: (phase: string) => void): Promise<T> {
+  let job = await api.post<RecoveryJob<T>>(path, input);
+  let unavailable = 0;
+  while (job.status === "queued" || job.status === "running") {
+    progress(job.phase);
+    await new Promise(resolve => setTimeout(resolve, 1500));
+    try {
+      job = await request<RecoveryJob<T>>(`/recovery/jobs/${job.id}`, {
+        cache: "no-store",
+        signal: AbortSignal.timeout(10000),
+      });
+      unavailable = 0;
+    } catch (error) {
+      if (!(error instanceof ApiError) || (error.status > 0 && error.status < 500)) throw error;
+      if (++unavailable >= 5) {
+        throw new Error("Status is temporarily unavailable. Run recovery again to reconnect to an active job.");
+      }
+    }
+  }
+  if (job.status === "failed" || job.result === null) {
+    throw new Error(job.error || "Recovery finished without a result.");
+  }
+  return job.result;
+}

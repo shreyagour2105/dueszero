@@ -11,7 +11,7 @@ DuesZero is an accounts receivable and recovery workspace for Indian MSMEs. It i
 ```mermaid
 flowchart LR
     Browser[Next.js workspace] -->|Bearer token| API[FastAPI]
-    API --> DB[(SQLite on persistent disk)]
+    API --> DB[(Local SQLite or hosted Turso)]
     API --> Graph[LangGraph recovery]
     Scheduler[Opt-in scheduler] --> Graph
     Graph -->|Structured tool selection| Model[Configured model endpoint]
@@ -23,6 +23,10 @@ flowchart LR
 ```
 
 The six domain agents provide reconciliation, investigation, planning, communication, negotiation, and compliance. With a model configured, the supervisor chooses among case-scoped tools and reconsiders after each tool result. SQLite records completed steps, outcomes, and run status. An interrupted run can resume from its last saved step. Recovery plans and their history remain inspectable in the case workspace.
+
+Case recovery and the synthetic demo return HTTP 202 and a job ID. The browser polls `GET /api/v1/recovery/jobs/{id}` for the workspace-scoped phase and result. The Render blueprint uses one backend instance and one worker. On restart, queued reviews resume and interrupted case reviews can reuse saved model checkpoints. An interrupted synthetic demo is marked failed so its already-committed fixture writes and webhooks are never automatically replayed.
+
+Crustdata and Olostep can run together when the buyer domain is already known. Without a domain, Olostep waits for the verified website from Crustdata. The asynchronous provider calls have total budgets of up to 12 seconds each for Crustdata and Olostep and 15 seconds per Gemini tool decision, with at most one retry for transient errors. Missing or failed evidence stays labelled in case activity. Model errors use the existing labelled deterministic fallback unless strict model mode is enabled.
 
 The model receives structured status, timing, and evidence outcomes. Payment recording, balance changes, and approval decisions stay in authenticated application code. Reminder execution is policy checked and simulated. With no model configured, the UI labels the deterministic LangGraph path. An incomplete model configuration or a failed model request is labelled as deterministic fallback.
 
@@ -64,18 +68,24 @@ See [provider setup](docs/provider-setup.md) for Cloud and self-hosted n8n. Dues
 
 The [Turso persistence experiment](docs/turso-persistence.md) documents the optional storage adapter, compatibility tests, and the deployment procedure for Render Free after hosted compatibility passes.
 
-The live frontend is [dueszero-frontend.onrender.com](https://dueszero-frontend.onrender.com) (HTTP 200) and the live backend is [dueszero-api.onrender.com](https://dueszero-api.onrender.com) (`/health` and `/docs` return HTTP 200). Both run on Render Free.
+The Render Free blueprint configures [the frontend](https://dueszero-frontend.onrender.com) and [the API](https://dueszero-api.onrender.com). Local development defaults to SQLite in WAL mode. The blueprint selects Turso for hosted storage because Render Free does not provide a persistent disk. The in-process scheduler pauses when the backend sleeps. [Render Free limits](https://render.com/docs/free)
 
-To finish syncing the Render `dueszero-api` service and n8n Cloud workflow:
+New evidence reports store the PDF in a database BLOB with a 1 MiB per-PDF limit. Downloads check SHA-256 before returning bytes. Legacy reports use their original file if available and intact. Generate a new report when a legacy file has disappeared.
 
-1. In Render Dashboard for `dueszero-api`, set `CORS_ORIGINS` to include `https://dueszero-frontend.onrender.com`, set `N8N_WEBHOOK_SECRET` to match `backend/.env`, and redeploy `dueszero-api` from `main` (which includes the `demo.run` Turso batching + Olostep shortener/timeout fix).
-2. Run `python3 scripts/check-production.py https://dueszero-frontend.onrender.com https://dueszero-api.onrender.com` to verify CORS and bearer authentication.
-3. Verify the signed Render receipt endpoint returns HTTP 200, then publish the [Cloud workflow](https://shreyagour.app.n8n.cloud/workflow/NRgjGTCIewY85xPn) and run the [four signed webhook checks](docs/provider-setup.md#n8n).
-4. Run the recovery demo through `https://dueszero-frontend.onrender.com` and verify persistence across a `dueszero-api` restart. [Render Blueprints](https://render.com/docs/infrastructure-as-code) · [Render Free limits](https://render.com/docs/free)
+### Production baseline for `d6f3c0d` (6 December 2026)
 
-SQLite in WAL mode remains the local default. The Free deployment stores reports and recovery checkpoints in Turso across Render restarts. Render's in-process scheduler pauses when the service sleeps. See the [Turso deployment notes](docs/turso-persistence.md) for cold-start limits and verification steps.
+GitHub `main` resolved to `d6f3c0d` and its verification check succeeded. The API health response exposes the app version. Confirming Render's deployed Git SHA, plan and database configuration requires the Render dashboard.
 
-After provisioning both hosts, run `python3 scripts/check-production.py FRONTEND_HTTPS_ORIGIN API_HTTPS_ORIGIN` to verify public connectivity, authentication, and CORS. Confirm the same synthetic invoice and report remain available across a backend restart. Hosted verification requires deployed URLs.
+| Check | Observed result |
+| --- | --- |
+| HTTPS, bearer authentication and CORS | Frontend and backend health returned HTTP 200 on retry after an initial backend HTTP 502 with `x-render-routing: no-deploy`. The allowed frontend origin received the expected CORS headers for an unauthenticated HTTP 401 and an authorization preflight. An unrelated origin received HTTP 400 on preflight without an allow-origin header. |
+| Recovery demo and autonomous review | The synthetic demo with a public buyer domain returned HTTP 502 after 46.6 seconds of observed request time. A demo without a buyer domain exceeded the 55-second client read timeout but later produced a retrievable invoice and a PDF with a matching SHA-256. The first recorded case event to report creation took 82 seconds on the server timeline. Full client-visible completion remains unverified. A separate autonomous review exceeded the 100-second client read timeout. |
+| Gemini, Crustdata, Olostep and Turso | Hosted signup and a synthetic invoice write returned HTTP 201. An authenticated integration request showed the recovery supervisor, Crustdata and Olostep as configured. The demo recorded errors from Crustdata and Olostep. Gemini tool execution and the deployed database engine remain unverified. The provider table above records earlier independent live checks. |
+| n8n Cloud | The production receipt rejected both an unsigned request and an invalid HMAC with HTTP 401. n8n reported the test webhook as unregistered (HTTP 404). The workflow was kept unpublished pending valid signature, invalid signature, expiry, identical replay and conflicting replay checks against the hosted receiver. |
+| Production browser suite | Playwright reached signup, invoice creation and the invoice case. The suite timed out waiting for the expected simulated reminder after **Run recovery**. A follow-up run timed out waiting for the created invoice link. A separate production sweep passed initial render and horizontal overflow checks on 18 routes at desktop and mobile widths. That sweep did not wait for every data request. |
+| Persistence across restart | A local API process restart retained the synthetic invoice, its byte-identical evidence PDF and all four signed receipts in SQLite. The production invoice and PDF hash were captured as a baseline. A controlled Render restart and post-restart check remain pending. This baseline release stored PDF files on the backend filesystem. |
+
+After confirming the Render deployment, rerun `python3 scripts/check-production.py https://dueszero-frontend.onrender.com https://dueszero-api.onrender.com`. Time **Autonomous demo** in a synthetic workspace, confirm the configured providers report successful calls, and compare the same invoice and evidence PDF before and after a controlled backend restart. Validate the hosted receiver before publishing the existing n8n workflow. After publishing, exercise all four events and check their correlated acknowledgments. [Provider setup](docs/provider-setup.md#n8n)
 
 ## Verification
 
@@ -94,6 +104,18 @@ npx --no-install tsc --noEmit
 
 Run the [browser smoke test](scripts/browser-smoke.cjs) against local frontend and backend servers with a disposable database. Install Playwright and Chromium in a test environment. Set `PLAYWRIGHT_MODULE` if Playwright is outside the repository, `FRONTEND_ORIGIN` if using a nondefault port, and `SCREENSHOT_DIR` to capture screenshots. Run `node --test automation/n8n/tests/*.test.cjs` to exercise the n8n validator code.
 
-The backend suite passed 51 tests with four opt-in live cases skipped in the standard run. Separate live runs passed Turso Cloud, Olostep, Crustdata, and Gemini. All 161 executable evaluations passed, covering financial arithmetic, extraction, policy, injection resistance, tool execution, planning, and replanning. The original 11-step demonstration remains covered by the backend suite.
+The submission regression suite passed all 51 original backend checks and seven additional cases, with four opt-in live cases skipped. All 161 executable evaluations passed. The 13 storage compatibility cases passed against a disposable libSQL server over HTTP, including queued recovery and PDF retrieval after reopening the connection. The browser smoke suite exercises both queued workflows, policy holds, approvals, PDF downloads and 19 routes. Four n8n validator fixtures passed. A separate local HTTP check exercised all four receipt routes and verified valid and invalid signatures, expiry, identical replay, and conflicting replay.
 
-The production build, ESLint, and TypeScript checks passed. Playwright passed the recovery flow and 19 routes at desktop and mobile widths, including approval and PDF download. Local production-mode checks passed HTTPS-origin CORS configuration and bearer authentication, and the persistence suite reopened the SQLite database successfully.
+[Promptfoo](https://www.promptfoo.dev/) 0.127.0 ran four synthetic document cases through DuesZero's actual scanner with four passes. With Python from the backend environment on `PATH`, run:
+
+```bash
+PROMPTFOO_DISABLE_TELEMETRY=1 promptfoo eval -c promptfoo/promptfooconfig.yaml --no-cache --no-share
+```
+
+Keploy 3.8.2 OSS installed successfully. The existing record/replay runner attempted capture, but the native recorder requires a privileged agent and could not start it in the cloud task environment. It recorded no tests, so replay remains pending. Keploy OSS does not capture native macOS applications and the Linux environment lacked the privileges to start its agent.
+
+The local production build, ESLint, and TypeScript checks passed. Against the local production-mode frontend, Playwright passed the recovery flow and 19 routes at desktop and mobile widths, including approval and PDF download. Local production-mode checks passed HTTPS-origin CORS configuration and bearer authentication, and the persistence suite reopened the SQLite database successfully.
+
+## Public submission audit
+
+Gitleaks found no credential matches across the full reachable Git history before submission. The historical screenshots use synthetic example-domain accounts. Git author metadata includes a personal email address, so review that metadata before changing repository visibility. The repository is private.

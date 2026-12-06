@@ -11,14 +11,14 @@ from pydantic import BaseModel, Field
 
 from app import store
 from app.core.config import settings
-from app.engine import auth, demo, evals
+from app.engine import auth, evals
 from app.engine.money import D, q
-from app.engine.recovery import Denied, Invalid, invoice_view, notify_n8n, org_settings
+from app.engine.recovery import invoice_view, notify_n8n, org_settings
 from app.engine.security import TOOLS
 from app.integrations import n8n
 from app.integrations.crustdata import get_crustdata_client
 from app.integrations.olostep import OlostepClient
-from app.workflows import supervisor
+from app.workflows import jobs, supervisor
 
 router = APIRouter(tags=["operations"])
 
@@ -133,7 +133,8 @@ def integrations(user=auth.CurrentUser):
              lambda event: (event.get("detail") or {}).get("model") == settings.LANGGRAPH_MODEL),
         {"name": "Keploy", "key": "keploy", "configured": bool(which("keploy")), "status": "configured" if which("keploy") else "unavailable",
          "purpose": "API test capture and replay (run from CLI; see keploy/README.md)", "last_call": None},
-    ], "email_status": "simulated"}
+    ], "email_status": "simulated", "storage_backend": settings.DATABASE_BACKEND,
+            "deployment_revision": os.getenv("RENDER_GIT_COMMIT")}
 
 
 class SettingsIn(BaseModel):
@@ -209,9 +210,15 @@ class DemoIn(BaseModel):
     buyer_domain: str = Field(default="", max_length=120, pattern=r"^[a-z0-9.\-]*$")
 
 
-@router.post("/demo/run")
-async def run_demo(body: DemoIn, user=auth.CurrentUser):
-    try:
-        return await demo.run(user["org_id"], user["email"], body.buyer_domain.strip().lower())
-    except (Invalid, Denied) as e:
-        raise HTTPException(status_code=422, detail=str(e))
+@router.post("/demo/run", status_code=202)
+def run_demo(body: DemoIn, user=auth.CurrentUser):
+    return jobs.public(jobs.enqueue(user["org_id"], "demo", user_email=user["email"],
+                                    buyer_domain=body.buyer_domain.strip().lower()))
+
+
+@router.get("/recovery/jobs/{job_id}")
+def recovery_job(job_id: str, user=auth.CurrentUser):
+    job = store.jobs.get(job_id, user["org_id"])
+    if job is None:
+        raise HTTPException(status_code=404, detail="Recovery job not found")
+    return jobs.public(job)

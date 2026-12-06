@@ -2,7 +2,7 @@
 
 import { Download } from "lucide-react";
 import { use, useState } from "react";
-import { api, ApiError, downloadFile, useApi, type CaseDetail, type Graph, type Installment } from "@/lib/api";
+import { api, runRecoveryJob, ApiError, downloadFile, useApi, type CaseDetail, type Graph, type Installment } from "@/lib/api";
 import { date, inr } from "@/lib/format";
 import { Button, Card, Empty, ErrorState, Field, Input, Modal, Notice, PageHeader, Skeleton, StatusBadge, Tabs, Textarea } from "@/components/ui";
 import { BuyerCard, EvidenceGraph, MessageThread, PlanView, Timeline } from "@/components/domain";
@@ -13,6 +13,7 @@ export default function CaseWorkspace({ params }: { params: Promise<{ id: string
   const { data, error, loading, reload } = useApi<CaseDetail>(`/cases/${id}`);
   const graph = useApi<Graph>(`/cases/${id}/graph`);
   const [tab, setTab] = useState("plan");
+  const [phase, setPhase] = useState("");
   const [busy, setBusy] = useState("");
   const [note, setNote] = useState<{ tone: "good" | "bad" | "warn"; text: string } | null>(null);
   const [reply, setReply] = useState("");
@@ -44,7 +45,8 @@ export default function CaseWorkspace({ params }: { params: Promise<{ id: string
         actions={<>
           <StatusBadge status={c.status} />
           <Button variant="primary" disabled={!!busy} loading={busy === "run"} onClick={() => act("run", async () => {
-            const result = await api.post<{ reminder: { status: string; rule?: string } | null; mode: string; in_progress?: boolean }>(`/cases/${id}/run`);
+            setPhase("Submitting recovery");
+            const result = await runRecoveryJob<{ reminder: { status: string; rule?: string } | null; mode: string; in_progress?: boolean }>(`/cases/${id}/run`, {}, setPhase);
             if (result.in_progress) return "A recovery review is already running.";
             const reminder = result.reminder;
             const modes: Record<string, string> = {
@@ -58,7 +60,7 @@ export default function CaseWorkspace({ params }: { params: Promise<{ id: string
               blocked: `Reminder blocked by policy (${reminder?.rule ?? "unknown rule"}).`,
             };
             return `Recovery review complete (${modes[result.mode]}). ${reminder ? outcomes[reminder.status] ?? "" : ""}`;
-          })}>Run recovery</Button>
+          })}>{busy === "run" ? phase : "Run recovery"}</Button>
           <Button loading={busy === "inv"} onClick={() => act("inv", async () => { const r = await api.post<{ risk: { band: string } }>(`/cases/${id}/investigate`); return `Investigation complete. Buyer risk: ${r.risk.band}.`; })}>Investigate buyer</Button>
           <Button loading={busy === "plan"} onClick={() => act("plan", async () => { await api.post(`/cases/${id}/plan`); return "Recovery plan updated."; })}>Re-plan</Button>
           <Button loading={busy === "rem"} onClick={() => act("rem", async () => { await api.post(`/cases/${id}/reminders`, { tone: inv.days_overdue > 45 ? "firm" : "courteous" }); return "Authorised reminder sent on the simulated channel."; })}>Send reminder</Button>

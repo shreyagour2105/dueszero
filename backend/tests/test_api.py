@@ -81,10 +81,23 @@ def test_dashboard_empty_state(client, auth):
     assert d["empty"] is True and d["totals"]["outstanding"] == "0.00"
 
 
+def finish_job(client, auth, response):
+    import asyncio
+
+    from app.workflows.jobs import work_once
+
+    assert response.status_code == 202, response.text
+    assert asyncio.run(work_once())
+    result = client.get(f"{H}/recovery/jobs/{response.json()['id']}", headers=auth)
+    assert result.status_code == 200
+    return result.json()
+
+
 def test_full_autonomous_recovery_flow(client, auth, no_network):
     r = client.post(f"{H}/demo/run", headers=auth, json={"buyer_domain": "fake.example"})
-    assert r.status_code == 200, r.text
-    out = r.json()
+    job = finish_job(client, auth, r)
+    assert job["status"] == "completed", job
+    out = job["result"]
     names = {s["name"]: s for s in out["steps"]}
     failed = [s for s in out["steps"] if not s["ok"]]
     assert not failed, failed
@@ -172,10 +185,10 @@ def test_case_recovery_runs_agents_and_skips_duplicate_reminder(client, auth, no
     inv = make_invoice(client, auth)
     path = f"{H}/cases/{inv['case_id']}"
     result = client.post(f"{path}/run", headers=auth)
-    assert result.status_code == 200, result.text
-    assert result.json()["investigation"]["crustdata"]["status"] == "verified"
-    assert result.json()["reminder"]["status"] == "simulated"
-    again = client.post(f"{path}/run", headers=auth).json()
+    result = finish_job(client, auth, result)["result"]
+    assert result["investigation"]["crustdata"]["status"] == "verified"
+    assert result["reminder"]["status"] == "simulated"
+    again = finish_job(client, auth, client.post(f"{path}/run", headers=auth))["result"]
     assert again["reminder"]["status"] == "already_sent"
     detail = client.get(path, headers=auth).json()
     assert detail["case"]["plan_version"] == 1
@@ -287,7 +300,7 @@ def test_recovery_follow_up_waits_for_seven_days_and_checks_for_reply(client, au
         "issue_date": str(today - timedelta(days=30)), "due_date": str(today - timedelta(days=10)),
     })
     path = f"{H}/cases/{response.json()['case_id']}"
-    run = client.post(f"{path}/run", headers=auth).json()
+    run = finish_job(client, auth, client.post(f"{path}/run", headers=auth))["result"]
     assert run["reminder"]["status"] == "simulated"
     message = store.messages.get(run["reminder"]["message_id"], None)
     store.messages.update(message["id"], message["org_id"], {
@@ -295,9 +308,9 @@ def test_recovery_follow_up_waits_for_seven_days_and_checks_for_reply(client, au
     })
     if buyer_replied:
         client.post(f"{path}/buyer-messages", headers=auth, json={"text": "We will pay shortly."})
-    follow_up = client.post(f"{path}/run", headers=auth).json()
+    follow_up = finish_job(client, auth, client.post(f"{path}/run", headers=auth))["result"]
     assert follow_up["reminder"]["status"] == ("already_sent" if buyer_replied else "simulated")
-    assert client.post(f"{path}/run", headers=auth).json()["reminder"]["status"] == "already_sent"
+    assert finish_job(client, auth, client.post(f"{path}/run", headers=auth))["result"]["reminder"]["status"] == "already_sent"
 
 
 @pytest.mark.storage_compat

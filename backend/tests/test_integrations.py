@@ -126,3 +126,55 @@ def test_n8n_receipt_rejects_tampering_stale_events_and_conflicting_replays(clie
     store.init()
     assert post(signed).json() == ack
     assert post(json.dumps({**packet, "payload": {}})).status_code == 409
+
+
+@pytest.mark.parametrize(("code", "attempts"), [(400, 1), (429, 2), (503, 2)])
+async def test_provider_retries_transient_http_only(code, attempts):
+    from app.integrations.provider_request import post
+
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(code)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        with pytest.raises(httpx.HTTPStatusError):
+            await post(client, "https://provider.example/test", budget=2)
+    assert len(requests) == attempts
+
+
+async def test_independent_evidence_runs_concurrently_and_degrades(client, auth, monkeypatch):
+    import asyncio
+
+    from app import store
+    from app.engine import recovery
+    from test_api import H, make_invoice
+
+    invoice = make_invoice(client, auth)
+    org, case_id = invoice["org_id"], invoice["case_id"]
+    case = store.cases.get(case_id, org)
+    store.buyers.update(case["buyer_id"], org, {"domain": "example.com"})
+    scrape_started = asyncio.Event()
+
+    class Crustdata:
+        configured = True
+
+        async def enrich_company(self, **_):
+            await asyncio.wait_for(scrape_started.wait(), timeout=1)
+            raise TimeoutError
+
+    class Olostep:
+        configured = True
+
+        async def scrape(self, url):
+            assert url == "https://example.com"
+            scrape_started.set()
+            return {"markdown": "Synthetic evidence", "url": url}
+
+    monkeypatch.setattr(recovery, "get_crustdata_client", Crustdata)
+    monkeypatch.setattr(recovery, "OlostepClient", Olostep)
+    outcome = await recovery.InvestigationAgent.investigate(org, case)
+    assert outcome["crustdata"]["status"] == "error"
+    assert outcome["olostep"]["status"] == "ok"
+    assert client.get(f"{H}/invoices/{invoice['id']}", headers=auth).json()["outstanding"] == invoice["outstanding"]

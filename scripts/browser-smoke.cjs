@@ -63,6 +63,16 @@ const dateOffset = days => new Date(Date.now() + days * 86400000).toISOString().
     await page.reload();
     await page.getByLabel('Run scheduled reviews for overdue invoices').waitFor();
     if (!(await page.getByLabel('Run scheduled reviews for overdue invoices').isChecked())) throw Error('Expected saved scheduler setting');
+    await page.goto(`${origin}/demo`);
+    await page.getByLabel('Buyer domain for live verification').fill('');
+    const demoAccepted = page.waitForResponse(response =>
+      response.url().endsWith('/api/v1/demo/run') && response.request().method() === 'POST');
+    await page.getByRole('button', { name: 'Run autonomous recovery' }).click();
+    assert.equal((await demoAccepted).status(), 202);
+    await page.getByText('All checks passed against stored state').waitFor();
+    const demoDownload = page.waitForEvent('download');
+    await page.getByRole('button', { name: 'Download evidence report' }).click();
+    assert.match((await demoDownload).suggestedFilename(), /\.pdf$/);
     const routes = ['/', '/signup', '/login', '/dashboard', '/demo', '/receivables', '/documents',
       '/reconciliation', '/cases', '/evidence', '/activity', '/buyers', '/simulator',
       '/approvals', '/automations', '/reports', '/evaluations', '/settings', caseURL];
@@ -91,7 +101,7 @@ const dateOffset = days => new Date(Date.now() + days * 86400000).toISOString().
     assert.deepEqual(overflows, [], "Mobile route overflow");
     assert.deepEqual(errors, []);
     assert.deepEqual(failures, []);
-    console.log(`Passed signup, recovery, dispute holds, installment approval, PDF download, scheduler settings, and ${routes.length} route checks.`);
+    console.log(`Passed signup, queued case recovery and demo, dispute holds, installment approval, PDF download, scheduler settings, and ${routes.length} route checks.`);
   } finally {
     await browser.close();
   }

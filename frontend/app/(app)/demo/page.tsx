@@ -3,11 +3,12 @@
 import { CheckCircle2, CircleAlert, Download } from "lucide-react";
 import Link from "next/link";
 import { useState } from "react";
-import { api, ApiError, downloadFile, type DemoResult } from "@/lib/api";
+import { runRecoveryJob, downloadFile, type DemoResult } from "@/lib/api";
 import { Button, Card, CardHeader, Field, Input, Notice, PageHeader, LinkButton } from "@/components/ui";
 
 export default function DemoPage() {
   const [domain, setDomain] = useState("razorpay.com");
+  const [phase, setPhase] = useState("");
   const [busy, setBusy] = useState(false);
   const [res, setRes] = useState<DemoResult | null>(null);
   const [err, setErr] = useState("");
@@ -17,9 +18,9 @@ export default function DemoPage() {
     setErr(""); setDErr("");
     const d = domain.trim().toLowerCase();
     if (d && !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(d)) { setDErr("Enter a domain like example.com, or leave blank."); return; }
-    setBusy(true); setRes(null);
-    try { setRes(await api.post<DemoResult>("/demo/run", { buyer_domain: d })); }
-    catch (e) { setErr((e as ApiError).message); }
+    setBusy(true); setPhase("Submitting recovery"); setRes(null);
+    try { setRes(await runRecoveryJob<DemoResult>("/demo/run", { buyer_domain: d }, setPhase)); }
+    catch (e) { setErr((e as Error).message); }
     finally { setBusy(false); }
   }
 
@@ -33,7 +34,7 @@ export default function DemoPage() {
             <Field label="Buyer domain for live verification" hint="Crustdata looks this real domain up. The invoice, dispute and amounts are synthetic." error={dErr}>
               {(id) => <Input id={id} value={domain} onChange={(e) => setDomain(e.target.value)} placeholder="example.com" />}
             </Field>
-            <Button variant="primary" loading={busy} onClick={run} className="w-full h-9">{busy ? "Agents working" : "Run autonomous recovery"}</Button>
+            <Button variant="primary" loading={busy} onClick={run} className="w-full h-9">{busy ? phase : "Run autonomous recovery"}</Button>
             {err && <Notice tone="bad">{err}</Notice>}
             <ol className="text-xs text-muted list-decimal pl-4 space-y-1">
               <li>Upload invoice of ₹1,20,000</li><li>Reconcile ₹35,000 partial payment</li><li>Reject a malicious document</li><li>Investigate the buyer</li>

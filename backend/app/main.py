@@ -12,6 +12,7 @@ from app import store
 from app.api.v1 import auth, buyer_intelligence, cases, documents, health, invoices, ops, payments, watches
 from app.core.config import settings
 from app.engine.recovery import Denied, Invalid
+from app.workflows import jobs
 from app.workflows.recovery import run_scheduler
 from app.workflows.supervisor import ModelUnavailable
 
@@ -26,13 +27,17 @@ async def lifespan(_app: FastAPI):
                               or "*" in origin or urlsplit(origin).path for origin in origins):
             raise RuntimeError("Production CORS_ORIGINS must list explicit HTTPS origins")
     store.init()
-    worker = asyncio.create_task(run_scheduler(settings.RECOVERY_INTERVAL_SECONDS))
+    jobs.recover_interrupted()
+    worker = asyncio.create_task(jobs.run_worker())
+    scheduler = asyncio.create_task(run_scheduler(settings.RECOVERY_INTERVAL_SECONDS, jobs.enqueue))
     try:
         yield
     finally:
-        worker.cancel()
-        with suppress(asyncio.CancelledError):
-            await worker
+        for task in (worker, scheduler):
+            task.cancel()
+        for task in (worker, scheduler):
+            with suppress(asyncio.CancelledError):
+                await task
         store.close()
 
 
