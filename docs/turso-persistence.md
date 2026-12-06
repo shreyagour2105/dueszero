@@ -16,9 +16,9 @@ For a local network test, start the official `sqld` server against a temporary d
 
 The suite checks commits and visibility across two connections, nested savepoints, rollback including all 161 evaluations, concurrent payment requests, workspace isolation, recovery checkpoint resume after reconnect, financial reconciliation, signed receipt deduplication, and approval replay protection. Repeat it against hosted Turso before deploying. Verify a freshly started process can read data written by the previous process. The existing local SQLite database requires a separate, explicitly reviewed migration if its records are needed on the hosted service.
 
-## Render Free and Vercel after hosted verification
+## Render Free
 
-Use the [Render Free Blueprint](../render.yaml) from `main` after hosted verification. The Blueprint creates a free web service and stores application data in Turso. Check the workspace's included usage and billing settings before applying it. With no payment method, Render suspends free services or disables new builds when the applicable allowance is exhausted.
+Use the [Render Free Blueprint](../render.yaml) from `main` to manage both services. When syncing an existing Blueprint, confirm that it updates `dueszero-api` in place and creates only `dueszero-frontend`. If the backend was created manually, create just the frontend from the dashboard using the settings below. Keep existing backend secrets and Turso settings. With no payment method, Render suspends free services or disables new builds when the applicable allowance is exhausted.
 
 | Setting | Value |
 | --- | --- |
@@ -29,8 +29,17 @@ Use the [Render Free Blueprint](../render.yaml) from `main` after hosted verific
 | Database | `DATABASE_BACKEND=turso`, `TURSO_DATABASE_URL`, and `TURSO_AUTH_TOKEN` |
 | Production authentication | `ENVIRONMENT=production` and a strong, persistent `SECRET_KEY` |
 | Integrations | Supply Gemini, Crustdata, and n8n settings through Render's environment settings. |
-| CORS | Set `CORS_ORIGINS` to the exact Vercel production HTTPS origin. |
+| CORS | Add the exact Render frontend HTTPS origin to the backend service's `CORS_ORIGINS` and redeploy. |
 
-In Vercel, set the project root to `frontend/` and Production `NEXT_PUBLIC_API_URL` to the Render HTTPS origin. Run `python3 scripts/check-production.py FRONTEND_HTTPS_ORIGIN API_HTTPS_ORIGIN` from the repository root. With synthetic accounts, verify authentication, tenant isolation, receipt handling, and persistence across a backend restart. Publish the n8n workflow only after the final HTTPS backend passes those checks.
+| Frontend setting | Value |
+| --- | --- |
+| Name, runtime, plan | `dueszero-frontend`, Node, Free |
+| Root directory | `frontend` |
+| Build command | `npm ci --include=dev && npm run build` |
+| Start command | `npm run start -- --hostname 0.0.0.0 --port "$PORT"` |
+| Health check path | `/` |
+| Build environment | `NODE_VERSION=22`, `SKIP_INSTALL_DEPS=true`, `NEXT_PUBLIC_API_URL=https://dueszero-api.onrender.com` |
+
+The Blueprint gets the API origin from the backend service's Render URL. For a manually created frontend, set that value before building because Next.js embeds it in the browser bundle. Run `python3 scripts/check-production.py FRONTEND_HTTPS_ORIGIN API_HTTPS_ORIGIN` from the repository root. With synthetic accounts, verify authentication, tenant isolation, receipt handling, and persistence across a backend restart. Publish the n8n workflow after confirming the Render endpoint accepts a correctly signed receipt.
 
 Render Free spins down after 15 minutes without inbound traffic, and waking can take about a minute. The in-process scheduler runs only while the backend process is awake. It cannot guarantee a review cadence or wake the service. Cold starts can also outlast the n8n callback timeout, so webhook delivery must be tested on both warm and sleeping instances before relying on it. Render Free also applies workspace instance-hour, build, and outbound traffic limits. [Render Free limits](https://render.com/docs/free)

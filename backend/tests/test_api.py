@@ -15,6 +15,16 @@ def test_requires_auth(client):
     assert client.get(f"{H}/invoices", headers={"Authorization": "Bearer nope"}).status_code == 401
 
 
+def test_api_root_links_to_health_and_docs(client):
+    root = client.get("/")
+    assert root.status_code == 200
+    status = root.json()
+    assert status["service"] == "dueszero-backend"
+    assert status["status"] == "online"
+    assert client.get(status["health"]).json()["status"] == "healthy"
+    assert client.get(status["docs"]).status_code == 200
+
+
 def test_register_validation_and_login(client):
     assert client.post(f"{H}/auth/register", json={"email": "bad", "password": "longenough1"}).status_code == 422
     assert client.post(f"{H}/auth/register", json={"email": "a@b.co", "password": "short"}).status_code == 422

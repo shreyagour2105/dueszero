@@ -1,4 +1,5 @@
 services:
+  # Render matches existing services by name. Preserve the live backend identity.
   - type: web
     name: dueszero-api
     runtime: python
@@ -38,3 +39,22 @@ services:
         sync: false
       - key: N8N_WEBHOOK_SECRET
         sync: false
+
+  - type: web
+    name: dueszero-frontend
+    runtime: node
+    plan: free
+    rootDir: frontend
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm run start -- --hostname 0.0.0.0 --port "$PORT"
+    healthCheckPath: /
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: SKIP_INSTALL_DEPS
+        value: "true"
+      - key: NEXT_PUBLIC_API_URL
+        fromService:
+          type: web
+          name: dueszero-api
+          envVarKey: RENDER_EXTERNAL_URL

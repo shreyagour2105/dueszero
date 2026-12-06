@@ -70,6 +70,17 @@ async def _model_unavailable(_, exc: ModelUnavailable):
     return JSONResponse(status_code=503, content={"detail": str(exc)})
 
 
+@app.get("/", include_in_schema=False)
+async def api_status():
+    return {
+        "service": "dueszero-backend",
+        "status": "online",
+        "version": settings.APP_VERSION,
+        "health": "/health",
+        "docs": app.docs_url,
+    }
+
+
 @app.get("/health")
 async def health_check():
     return {
