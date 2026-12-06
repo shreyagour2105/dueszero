@@ -72,6 +72,12 @@ The Render Free blueprint configures [the frontend](https://dueszero-frontend.on
 
 New evidence reports store the PDF in a database BLOB with a 1 MiB per-PDF limit. Downloads check SHA-256 before returning bytes. Legacy reports use their original file if available and intact. Generate a new report when a legacy file has disappeared.
 
+### Submission release verification for `b90f34c`
+
+Render's authenticated integrations endpoint reported the matching code revision and `turso` storage. An authenticated read succeeded, but subsequent authenticated production probes timed out or returned HTTP 502. Hosted recovery completion, new PDF retrieval, and successful Gemini, Crustdata and Olostep calls remain unverified. The hosted receipt rejected an invalid HMAC with HTTP 401. The production n8n webhook was still unregistered, and publication is pending full hosted signature and replay validation.
+
+The synthetic local demo completed 11/11 checks over the libSQL adapter in 1.23 seconds, including queue polling. A fresh backend process using the same disposable libSQL database retrieved the invoice, the byte-identical PDF and the four signed receipts. Use the local demo when the hosted service is unreliable.
+
 ### Production baseline for `d6f3c0d` (6 December 2026)
 
 GitHub `main` resolved to `d6f3c0d` and its verification check succeeded. The API health response exposes the app version. Confirming Render's deployed Git SHA, plan and database configuration requires the Render dashboard.
