@@ -8,7 +8,9 @@ state and live integration responses.
 """
 from __future__ import annotations
 
+import asyncio
 import re
+from urllib.parse import urlsplit
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Awaitable, Callable, Dict, List, Optional
@@ -336,7 +338,11 @@ class InvestigationAgent:
                 result["crustdata"] = {"status": "error", "error": redact(str(e))[:200]}
 
         # --- Olostep: public evidence
-        target = website or (f"https://{buyer['domain']}" if buyer.get("domain") else None)
+        shorteners = {"bit.ly", "t.co", "lnkd.in", "goo.gl", "tinyurl.com"}
+        if website and urlsplit(website).hostname in shorteners and buyer.get("domain"):
+            target = f"https://{buyer['domain']}"
+        else:
+            target = website or (f"https://{buyer['domain']}" if buyer.get("domain") else None)
         if not ol.configured:
             log_event(org, case["id"], "investigation", "olostep_scrape", "blocked",
                       "Olostep not configured (OLOSTEP_API_KEY missing); public evidence retrieval skipped", {}, "low",
@@ -346,9 +352,12 @@ class InvestigationAgent:
             result["olostep"] = {"status": "no_target"}
         else:
             try:
-                r = await arun_tool(org, case["id"], "olostep_scrape", PolicyContext(), lambda: ol.scrape(target),
-                                    lambda r: f"Retrieved public page '{r.get('page_title') or target}' ({len(r['markdown'])} chars)",
-                                    lambda r: {"url": r["url"], "scrape_id": r.get("scrape_id")})
+                r = await arun_tool(
+                    org, case["id"], "olostep_scrape", PolicyContext(),
+                    lambda: asyncio.wait_for(ol.scrape(target), timeout=min(settings.OLOSTEP_TIMEOUT, 12)),
+                    lambda r: f"Retrieved public page '{r.get('page_title') or target}' ({len(r['markdown'])} chars)",
+                    lambda r: {"url": r["url"], "scrape_id": r.get("scrape_id")},
+                )
                 result["olostep"] = {"status": "ok", "url": target, "title": r.get("page_title")}
                 add_evidence(org, case["id"], "public_evidence", r.get("page_title") or target, "olostep",
                              {"url": target, "excerpt": r["markdown"][:500]}, links, "verified")

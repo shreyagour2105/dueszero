@@ -97,6 +97,7 @@ def auth(register_owner, request):
 @pytest.fixture()
 def no_network(monkeypatch):
     """Replace third-party clients so unit tests never spend credits or need keys."""
+    from app.core.config import settings
     from app.engine import recovery
 
     class FakeCD:
@@ -109,3 +110,6 @@ def no_network(monkeypatch):
         configured = False
     monkeypatch.setattr(recovery, "get_crustdata_client", lambda: FakeCD())
     monkeypatch.setattr(recovery, "OlostepClient", lambda: FakeOL())
+    monkeypatch.setattr(settings, "RECOVERY_MODEL_PROVIDER", "deterministic")
+    monkeypatch.setattr(settings, "RECOVERY_MODEL_REQUIRED", False)
+    monkeypatch.setattr(settings, "N8N_BASE_URL", None)

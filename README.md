@@ -64,12 +64,14 @@ See [provider setup](docs/provider-setup.md) for Cloud and self-hosted n8n. Dues
 
 The [Turso persistence experiment](docs/turso-persistence.md) documents the optional storage adapter, compatibility tests, and the deployment procedure for Render Free after hosted compatibility passes.
 
-The live backend is [dueszero-api.onrender.com](https://dueszero-api.onrender.com). Its [health endpoint](https://dueszero-api.onrender.com/health) and [API documentation](https://dueszero-api.onrender.com/docs) return HTTP 200. The Render frontend URL is pending provisioning.
+The live frontend is [dueszero-frontend.onrender.com](https://dueszero-frontend.onrender.com) (HTTP 200) and the live backend is [dueszero-api.onrender.com](https://dueszero-api.onrender.com) (`/health` and `/docs` return HTTP 200). Both run on Render Free.
 
-1. If the live backend is already Blueprint-managed, open that existing Blueprint and review its sync plan. Apply it only if it reuses `dueszero-api` and creates just the Free `dueszero-frontend` service. The [Blueprint](render.yaml) references the existing service name so its environment and Turso connection can be reused.
-2. For a dashboard-managed backend, keep that service and create only the frontend via **Render Dashboard → New → Web Service**. Select the private repository and `main`, choose Node and Free, and use the frontend build and start settings in the [Render runbook](docs/turso-persistence.md#render-free). Set frontend `NEXT_PUBLIC_API_URL` to the existing backend HTTPS origin before its build.
-3. Add the actual frontend HTTPS origin to `CORS_ORIGINS` on the existing backend service and redeploy it. Keep Turso, the authentication signing key, and existing integration settings in place. Set Render's `N8N_WEBHOOK_SECRET` to the same value as the signed smoke-test sender in `backend/.env`.
-4. Verify the signed Render receipt, publish the Cloud workflow, and run the [four signed webhook checks](docs/provider-setup.md#n8n). Check the matching n8n executions. [Render Blueprints](https://render.com/docs/infrastructure-as-code) · [Render Free limits](https://render.com/docs/free)
+To finish syncing the Render `dueszero-api` service and n8n Cloud workflow:
+
+1. In Render Dashboard for `dueszero-api`, set `CORS_ORIGINS` to include `https://dueszero-frontend.onrender.com`, set `N8N_WEBHOOK_SECRET` to match `backend/.env`, and redeploy `dueszero-api` from `main` (which includes the `demo.run` Turso batching + Olostep shortener/timeout fix).
+2. Run `python3 scripts/check-production.py https://dueszero-frontend.onrender.com https://dueszero-api.onrender.com` to verify CORS and bearer authentication.
+3. Verify the signed Render receipt endpoint returns HTTP 200, then publish the [Cloud workflow](https://shreyagour.app.n8n.cloud/workflow/NRgjGTCIewY85xPn) and run the [four signed webhook checks](docs/provider-setup.md#n8n).
+4. Run the recovery demo through `https://dueszero-frontend.onrender.com` and verify persistence across a `dueszero-api` restart. [Render Blueprints](https://render.com/docs/infrastructure-as-code) · [Render Free limits](https://render.com/docs/free)
 
 SQLite in WAL mode remains the local default. The Free deployment stores reports and recovery checkpoints in Turso across Render restarts. Render's in-process scheduler pauses when the service sleeps. See the [Turso deployment notes](docs/turso-persistence.md) for cold-start limits and verification steps.
 

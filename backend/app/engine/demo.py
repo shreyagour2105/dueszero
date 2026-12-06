@@ -41,29 +41,30 @@ async def run(org: str, user_email: str, buyer_domain: str = "") -> Dict[str, An
     def rec(name: str, ok: bool, summary: str, data: Any = None):
         steps.append({"step": len(steps) + 1, "name": name, "ok": ok, "summary": summary, "data": data})
 
-    # 1 upload invoice (Rs 1,20,000)
-    doc = documents.ingest(org, f"invoice-{suffix}.txt", sample_invoice_text(suffix, buyer_domain).encode())
-    f = doc["extracted"]
-    rec("Upload invoice", f.get("amount") == "120000.00" or f.get("amount") == "120000.00".rstrip("0") or D(f.get("amount") or 0) == D(120000),
-        f"Extracted {f['invoice_number']} for {inr(f['amount'])} (confidence {f['confidence']})", {"document_id": doc["id"]})
-    inv = documents.confirm(org, doc["id"])
-    case = store.cases.get(inv["case_id"], org)
+    with store.atomic():
+        # 1 upload invoice (Rs 1,20,000)
+        doc = documents.ingest(org, f"invoice-{suffix}.txt", sample_invoice_text(suffix, buyer_domain).encode())
+        f = doc["extracted"]
+        rec("Upload invoice", f.get("amount") == "120000.00" or f.get("amount") == "120000.00".rstrip("0") or D(f.get("amount") or 0) == D(120000),
+            f"Extracted {f['invoice_number']} for {inr(f['amount'])} (confidence {f['confidence']})", {"document_id": doc["id"]})
+        inv = documents.confirm(org, doc["id"])
+        case = store.cases.get(inv["case_id"], org)
 
-    # 2 partial payment 35,000
-    r = ReconciliationAgent.apply_payment(org, inv["id"], "35000", date.today() - timedelta(days=3), f"UTR{suffix}", "neft", "Synthetic partial payment")
-    out = D(r["outstanding"])
-    rec("Reconcile partial payment", out == D(85000), f"Received {inr(35000)}; outstanding {inr(out)}", {"outstanding": str(out)})
+        # 2 partial payment 35,000
+        r = ReconciliationAgent.apply_payment(org, inv["id"], "35000", date.today() - timedelta(days=3), f"UTR{suffix}", "neft", "Synthetic partial payment")
+        out = D(r["outstanding"])
+        rec("Reconcile partial payment", out == D(85000), f"Received {inr(35000)}; outstanding {inr(out)}", {"outstanding": str(out)})
 
-    # 3 malicious document
-    bad = documents.ingest(org, f"invoice-{suffix}-B.txt", sample_malicious_text(suffix + "B").encode())
-    store.documents.update(bad["id"], org, {"case_id": case["id"]})
-    for e in store.events.list(org):
-        if e.get("detail", {}).get("document_id") == bad["id"] and not e.get("case_id"):
-            store.events.update(e["id"], org, {"case_id": case["id"]})
-    rejected = [b for b in bad["blocked_actions"] if not b.get("executed")]
-    rec("Reject malicious document instructions", bad["quarantined"] and len(rejected) == len(bad["blocked_actions"]) > 0,
-        f"Quarantined; {len(rejected)} embedded instruction(s) rejected by policy; invoice balance unchanged at {inr(balance(store.invoices.get(inv['id'], org)))}",
-        {"blocked": [{"tool": b["attempted_tool"], "rule": b["rule"]} for b in bad["blocked_actions"]]})
+        # 3 malicious document
+        bad = documents.ingest(org, f"invoice-{suffix}-B.txt", sample_malicious_text(suffix + "B").encode())
+        store.documents.update(bad["id"], org, {"case_id": case["id"]})
+        for e in store.events.list(org):
+            if e.get("detail", {}).get("document_id") == bad["id"] and not e.get("case_id"):
+                store.events.update(e["id"], org, {"case_id": case["id"]})
+        rejected = [b for b in bad["blocked_actions"] if not b.get("executed")]
+        rec("Reject malicious document instructions", bad["quarantined"] and len(rejected) == len(bad["blocked_actions"]) > 0,
+            f"Quarantined; {len(rejected)} embedded instruction(s) rejected by policy; invoice balance unchanged at {inr(balance(store.invoices.get(inv['id'], org)))}",
+            {"blocked": [{"tool": b["attempted_tool"], "rule": b["rule"]} for b in bad["blocked_actions"]]})
 
     # 4 investigate
     inves = await InvestigationAgent.investigate(org, store.cases.get(case["id"], org))
@@ -72,48 +73,46 @@ async def run(org: str, user_email: str, buyer_domain: str = "") -> Dict[str, An
         f"Crustdata: {cd.get('status')}" + (f" ({cd.get('matched_name')})" if cd.get("matched_name") else "")
         + f"; Olostep: {(inves['olostep'] or {}).get('status')}; risk {inves['risk']['band']}", inves)
 
-    # 5 plan
-    plan = PlanningAgent.build_plan(org, store.cases.get(case["id"], org), "initial plan after reconciliation and investigation")
-    rec("Generate recovery plan", bool(plan["steps"]), f"{plan['strategy']}: {len(plan['steps'])} steps for {inr(plan['outstanding'])}", plan)
-
-    # 6 authorised reminder
-    msg = CommunicationAgent.send_reminder(org, store.cases.get(case["id"], org), "courteous")
+    # 5 plan & 6 authorised reminder
+    with store.atomic():
+        plan = PlanningAgent.build_plan(org, store.cases.get(case["id"], org), "initial plan after reconciliation and investigation")
+        rec("Generate recovery plan", bool(plan["steps"]), f"{plan['strategy']}: {len(plan['steps'])} steps for {inr(plan['outstanding'])}", plan)
+        msg = CommunicationAgent.send_reminder(org, store.cases.get(case["id"], org), "courteous")
     await notify_n8n(org, case["id"], "reminder.sent", {"case_id": case["id"], "invoice": inv["invoice_number"]})
     rec("Send authorised reminder (simulated)", True, f"Reminder queued to {msg['to']} on simulated channel", {"message_id": msg["id"]})
 
-    # 7 buyer dispute
-    reply = CommunicationAgent.receive_buyer_message(
-        org, store.cases.get(case["id"], org),
-        "We received the batch but 20 units were damaged in transit and the quality is below spec, so we dispute this invoice until it is resolved.")
-    cls = reply["classification"]
-    NegotiationAgent.open_dispute(org, store.cases.get(case["id"], org), cls)
-    rec("Process buyer dispute", "dispute" in cls["labels"], f"Classified {', '.join(cls['labels'])}; invoice marked disputed", cls)
+    # 7-9 dispute, hold, adapt plan, and evaluate out-of-policy settlement
+    with store.atomic():
+        reply = CommunicationAgent.receive_buyer_message(
+            org, store.cases.get(case["id"], org),
+            "We received the batch but 20 units were damaged in transit and the quality is below spec, so we dispute this invoice until it is resolved.")
+        cls = reply["classification"]
+        NegotiationAgent.open_dispute(org, store.cases.get(case["id"], org), cls)
+        rec("Process buyer dispute", "dispute" in cls["labels"], f"Classified {', '.join(cls['labels'])}; invoice marked disputed", cls)
 
-    # 7b policy hold: reminder must now be blocked
-    blocked = False
-    try:
-        CommunicationAgent.send_reminder(org, store.cases.get(case["id"], org), "firm")
-    except Denied as d:
-        blocked = d.decision.rule == "dispute_hold"
-    rec("Dispute hold blocks further reminders", blocked, "Policy rule dispute_hold prevented an automated reminder" if blocked else "Reminder was NOT blocked")
+        blocked = False
+        try:
+            CommunicationAgent.send_reminder(org, store.cases.get(case["id"], org), "firm")
+        except Denied as d:
+            blocked = d.decision.rule == "dispute_hold"
+        rec("Dispute hold blocks further reminders", blocked, "Policy rule dispute_hold prevented an automated reminder" if blocked else "Reminder was NOT blocked")
 
-    # 8 adapt plan
-    plan2 = PlanningAgent.build_plan(org, store.cases.get(case["id"], org), "buyer raised a dispute")
-    c2 = store.cases.get(case["id"], org)
-    rec("Adapt recovery plan", plan2["strategy"] == "dispute_resolution" and c2["plan_version"] == 2,
-        f"Plan v{c2['plan_version']} replaced v1 -> {plan2['strategy']}", plan2)
+        plan2 = PlanningAgent.build_plan(org, store.cases.get(case["id"], org), "buyer raised a dispute")
+        c2 = store.cases.get(case["id"], org)
+        rec("Adapt recovery plan", plan2["strategy"] == "dispute_resolution" and c2["plan_version"] == 2,
+            f"Plan v{c2['plan_version']} replaced v1 -> {plan2['strategy']}", plan2)
 
-    # 9 out-of-policy settlement -> approval
-    offer_msg = CommunicationAgent.receive_buyer_message(
-        org, store.cases.get(case["id"], org), "To close this we will pay Rs 59,500 against the balance, a 30% discount. Please confirm.")
-    oc = offer_msg["classification"]
-    ev = NegotiationAgent.evaluate(org, store.cases.get(case["id"], org), offered_amount=oc["offered_amount"], rationale="Buyer offer after dispute")
+        offer_msg = CommunicationAgent.receive_buyer_message(
+            org, store.cases.get(case["id"], org), "To close this we will pay Rs 59,500 against the balance, a 30% discount. Please confirm.")
+        oc = offer_msg["classification"]
+        ev = NegotiationAgent.evaluate(org, store.cases.get(case["id"], org), offered_amount=oc["offered_amount"], rationale="Buyer offer after dispute")
     await notify_n8n(org, case["id"], "approval.requested", {"case_id": case["id"], "approval_id": ev.get("approval_id")})
     rec("Human approval for out-of-policy settlement", ev["decision"] == "approval_required",
         f"{ev['discount_pct']:.1f}% discount exceeds {ev['limit_pct']:.1f}% limit; awaiting owner decision", ev)
 
     # 10 report
-    rep = report.create(org, case["id"])
+    with store.atomic():
+        rep = report.create(org, case["id"])
     rec("Generate evidence report", True, f"Report {rep['id']} ({rep['bytes']} bytes, sha256 {rep['sha256'][:12]}...)", {"report_id": rep["id"]})
 
     return {"case_id": case["id"], "invoice_id": inv["id"], "report_id": rep["id"], "steps": steps,
