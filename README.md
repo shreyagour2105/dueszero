@@ -61,6 +61,8 @@ See [provider setup](docs/provider-setup.md) for Cloud and self-hosted n8n. Dues
 
 ## Deployment
 
+The [Turso persistence experiment](docs/turso-persistence.md) documents the optional storage adapter, compatibility tests, and the deployment procedure for Render Free after hosted compatibility passes.
+
 Production backend and frontend URLs are pending provisioning.
 
 1. After approving the Render service and disk charges, open **Render Dashboard → New → Blueprint**, authorize access to the private GitHub repository, and select its `main` branch. Review the Starter service and 1 GB disk before deploying. [Render Blueprints](https://render.com/docs/infrastructure-as-code) · [Render persistent disks](https://render.com/docs/disks)

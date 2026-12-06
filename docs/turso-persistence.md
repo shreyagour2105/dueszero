@@ -1,0 +1,36 @@
+# Turso persistence experiment
+
+DuesZero defaults to Python's built-in SQLite driver. Set `DATABASE_BACKEND=turso` explicitly to use the optional libSQL driver. This adapter targets Turso Cloud databases created with the **libSQL** engine. It opens a direct network connection and does not use a local replica, so Render's temporary filesystem is outside the database write path.
+
+## Compatibility test
+
+Use an empty, disposable libSQL database for synthetic test writes. For hosted verification, create a Free libSQL database in Turso and issue a database-scoped read/write token. Set `DZ_TEST_TURSO_URL` and `DZ_TEST_TURSO_TOKEN` through the test shell's secret configuration. Production environment variables alone do not select the remote test database. The suite creates tables and synthetic records. It never clears the remote database.
+
+```sh
+cd backend
+.venv/bin/python -m pip install -r requirements-turso.txt
+.venv/bin/python -m pytest -q -m storage_compat --turso-storage
+```
+
+For a local network test, start the official `sqld` server against a temporary directory, bound to loopback. Use its HTTP origin as `DZ_TEST_TURSO_URL` and leave the test token unset if the local server runs without authentication. Hosted verification also needs the actual Turso TLS endpoint and token. [Turso Python quickstart](https://docs.turso.tech/sdk/python/quickstart) · [libSQL server releases](https://github.com/tursodatabase/libsql/releases)
+
+The suite checks commits and visibility across two connections, nested savepoints, rollback including all 161 evaluations, concurrent payment requests, workspace isolation, recovery checkpoint resume after reconnect, financial reconciliation, signed receipt deduplication, and approval replay protection. Repeat it against hosted Turso before deploying. Verify a freshly started process can read data written by the previous process. The existing local SQLite database requires a separate, explicitly reviewed migration if its records are needed on the hosted service.
+
+## Render Free and Vercel after hosted verification
+
+Create a Free Render Web Service manually from the reviewed experiment branch after the hosted tests pass. The repository's existing Render Blueprint targets a paid service with a disk, so use the settings below for the Free service.
+
+| Setting | Value |
+| --- | --- |
+| Root directory | `backend` |
+| Build command | `pip install -r requirements.txt -r requirements-turso.txt` |
+| Start command | `uvicorn app.main:app --host 0.0.0.0 --port "$PORT" --workers 1` |
+| Health check path | `/health` |
+| Database | `DATABASE_BACKEND=turso`, `TURSO_DATABASE_URL`, and `TURSO_AUTH_TOKEN` |
+| Production authentication | `ENVIRONMENT=production` and a strong, persistent `SECRET_KEY` |
+| Integrations | Supply Gemini, Crustdata, and n8n settings through Render's environment settings. |
+| CORS | Set `CORS_ORIGINS` to the exact Vercel production HTTPS origin. |
+
+In Vercel, set the project root to `frontend/` and Production `NEXT_PUBLIC_API_URL` to the Render HTTPS origin. Run `python3 scripts/check-production.py FRONTEND_HTTPS_ORIGIN API_HTTPS_ORIGIN` from the repository root. With synthetic accounts, verify authentication, tenant isolation, receipt handling, and persistence across a backend restart. Publish the n8n workflow only after the final HTTPS backend passes those checks.
+
+Render Free spins down after 15 minutes without inbound traffic, and waking can take about a minute. The in-process scheduler runs only while the backend process is awake. It cannot guarantee a review cadence or wake the service. Cold starts can also outlast the n8n callback timeout, so webhook delivery must be tested on both warm and sleeping instances before relying on it. Render Free also applies workspace instance-hour, build, and outbound traffic limits. [Render Free limits](https://render.com/docs/free)

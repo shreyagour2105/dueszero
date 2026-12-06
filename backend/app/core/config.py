@@ -2,7 +2,7 @@
 
 from pathlib import Path
 from typing import Literal, Optional
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
@@ -60,7 +60,10 @@ class Settings(BaseSettings):
     RESEND_FROM_EMAIL: str = "noreply@dueszero.in"
 
     # Persistence
+    DATABASE_BACKEND: Literal["sqlite", "turso"] = "sqlite"
     DATABASE_PATH: str = "data/dueszero.db"
+    TURSO_DATABASE_URL: Optional[str] = None
+    TURSO_AUTH_TOKEN: Optional[SecretStr] = None
     CORS_ORIGINS: str = "http://localhost:3000,http://127.0.0.1:3000"
 
     # Policy defaults (INR)

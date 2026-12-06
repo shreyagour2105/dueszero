@@ -99,6 +99,7 @@ async def test_n8n_signed_event_requires_matching_acknowledgment(monkeypatch, ac
     assert (await n8n.trigger("case.disputed", {"case_id": "case-test"}))["ok"] is accepted
 
 
+@pytest.mark.storage_compat
 def test_n8n_receipt_rejects_tampering_stale_events_and_conflicting_replays(client, monkeypatch):
     import hmac
     import time

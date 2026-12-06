@@ -45,6 +45,7 @@ def test_redaction():
     assert "abcdefghij12345" not in redact("Bearer abcdefghij12345")
 
 
+@pytest.mark.storage_compat
 def test_all_eval_suites_pass(db):
     res = evals.run_all()
     failures = [(s, c["name"]) for s, v in res["suites"].items() for c in v["cases"] if not c["pass"]]

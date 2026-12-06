@@ -1,4 +1,4 @@
-"""Persistent application state (SQLite, stdlib only).
+"""Persistent application state backed by SQLite or remote libSQL.
 
 Every record is a JSON document scoped to an organisation (workspace).
 All reads/writes take ``org_id`` so workspace isolation is enforced here,
@@ -13,9 +13,12 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 from app.core.config import settings
+
+if TYPE_CHECKING:
+    from libsql import Connection as LibSQLConnection
 
 TABLES = [
     "users", "buyers", "invoices", "payments", "documents", "cases",
@@ -24,8 +27,7 @@ TABLES = [
 ]
 
 _lock = threading.RLock()
-_conn: Optional[sqlite3.Connection] = None
-_path: Optional[str] = None
+_conn: sqlite3.Connection | LibSQLConnection | None = None
 
 
 @contextmanager
@@ -57,6 +59,14 @@ def rollback_scope():
     """Run synchronous benchmark operations and discard their writes."""
     with _lock:
         db = _db()
+        if not db.in_transaction:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+            finally:
+                db.rollback()
+            return
+
         db.execute("SAVEPOINT benchmark")
         try:
             yield
@@ -74,31 +84,51 @@ def new_id() -> str:
 
 
 def init(path: Optional[str] = None) -> None:
-    """(Re)open the database. Tests pass ':memory:' or a temp path."""
-    global _conn, _path
+    """Open the configured database, or an explicitly supplied SQLite file."""
+    global _conn
+    with _lock:
+        close()
+        remote = path is None and settings.DATABASE_BACKEND == "turso"
+        if remote:
+            from app.integrations import turso
+
+            connection = turso.connect()
+        else:
+            local_path = path or settings.DATABASE_PATH
+            if local_path != ":memory:":
+                Path(local_path).parent.mkdir(parents=True, exist_ok=True)
+            connection = sqlite3.connect(local_path, check_same_thread=False, isolation_level=None)
+
+        try:
+            if not remote:
+                connection.execute("PRAGMA busy_timeout = 5000")
+                connection.execute("PRAGMA journal_mode = WAL")
+            for table in TABLES:
+                connection.execute(
+                    f"CREATE TABLE IF NOT EXISTS {table} (id TEXT PRIMARY KEY, org_id TEXT, "
+                    f"seq INTEGER, created_at TEXT, data TEXT NOT NULL)"
+                )
+                connection.execute(f"CREATE INDEX IF NOT EXISTS ix_{table}_org ON {table}(org_id)")
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS n8n_receipts (event_id TEXT PRIMARY KEY, event TEXT NOT NULL, "
+                "digest TEXT NOT NULL, expires_at INTEGER NOT NULL)"
+            )
+            connection.execute("CREATE INDEX IF NOT EXISTS ix_n8n_receipts_expiry ON n8n_receipts(expires_at)")
+        except BaseException:
+            connection.close()
+            raise
+        _conn = connection
+
+
+def close() -> None:
+    global _conn
     with _lock:
         if _conn is not None:
-            _conn.close()
-        _path = path or settings.DATABASE_PATH
-        if _path != ":memory:":
-            Path(_path).parent.mkdir(parents=True, exist_ok=True)
-        _conn = sqlite3.connect(_path, check_same_thread=False, isolation_level=None)
-        _conn.execute("PRAGMA busy_timeout = 5000")
-        _conn.execute("PRAGMA journal_mode = WAL")
-        for t in TABLES:
-            _conn.execute(
-                f"CREATE TABLE IF NOT EXISTS {t} (id TEXT PRIMARY KEY, org_id TEXT, "
-                f"seq INTEGER, created_at TEXT, data TEXT NOT NULL)"
-            )
-            _conn.execute(f"CREATE INDEX IF NOT EXISTS ix_{t}_org ON {t}(org_id)")
-        _conn.execute(
-            "CREATE TABLE IF NOT EXISTS n8n_receipts (event_id TEXT PRIMARY KEY, event TEXT NOT NULL, "
-            "digest TEXT NOT NULL, expires_at INTEGER NOT NULL)"
-        )
-        _conn.execute("CREATE INDEX IF NOT EXISTS ix_n8n_receipts_expiry ON n8n_receipts(expires_at)")
+            connection, _conn = _conn, None
+            connection.close()
 
 
-def _db() -> sqlite3.Connection:
+def _db() -> sqlite3.Connection | LibSQLConnection:
     if _conn is None:
         init()
     return _conn  # type: ignore[return-value]
@@ -128,11 +158,10 @@ class Table:
         rec["org_id"] = org_id
         rec.setdefault("created_at", now())
         with _lock:
-            db = _db()
-            seq = db.execute(f"SELECT COALESCE(MAX(seq),0)+1 FROM {self.name}").fetchone()[0]
-            db.execute(
-                f"INSERT INTO {self.name}(id, org_id, seq, created_at, data) VALUES (?,?,?,?,?)",
-                (rec["id"], org_id, seq, rec["created_at"], json.dumps(rec, default=str)),
+            _db().execute(
+                f"INSERT INTO {self.name}(id, org_id, seq, created_at, data) "
+                f"SELECT ?, ?, COALESCE(MAX(seq), 0) + 1, ?, ? FROM {self.name}",
+                (rec["id"], org_id, rec["created_at"], json.dumps(rec, default=str)),
             )
         return rec
 
@@ -161,7 +190,7 @@ class Table:
         return out
 
     def update(self, id: str, org_id: Optional[str], patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        with _lock:
+        with atomic():
             rec = self.get(id, org_id)
             if not rec:
                 return None
@@ -171,7 +200,7 @@ class Table:
         return rec
 
     def delete(self, id: str, org_id: str) -> bool:
-        with _lock:
+        with atomic():
             if not self.get(id, org_id):
                 return False
             _db().execute(f"DELETE FROM {self.name} WHERE id=?", (id,))

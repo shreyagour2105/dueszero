@@ -33,6 +33,7 @@ def test_invoice_validation(client, auth):
     assert dup.status_code == 422
 
 
+@pytest.mark.storage_compat
 def test_partial_payment_balance(client, auth):
     inv = make_invoice(client, auth)
     r = client.post(f"{H}/payments", headers=auth, json={"invoice_id": inv["id"], "amount": "35000", "reference": "UTR1", "payment_date": "2026-02-10"})
@@ -40,6 +41,7 @@ def test_partial_payment_balance(client, auth):
     assert r.json()["outstanding"] == "85000.00" and r.json()["invoice_status"] == "partially_paid"
 
 
+@pytest.mark.storage_compat
 def test_duplicate_overpayment_future_rejected(client, auth):
     inv = make_invoice(client, auth)
     p = {"invoice_id": inv["id"], "amount": "1000", "reference": "R1", "payment_date": "2026-02-10"}
@@ -50,10 +52,10 @@ def test_duplicate_overpayment_future_rejected(client, auth):
     assert client.post(f"{H}/payments", headers=auth, json={**p, "reference": "R4", "amount": "abc"}).status_code == 422
 
 
-def test_workspace_isolation(client, auth):
+@pytest.mark.storage_compat
+def test_workspace_isolation(client, auth, register_owner):
     inv = make_invoice(client, auth)
-    other = client.post(f"{H}/auth/register", json={"email": "other@example.com", "password": "correct-horse"}).json()["token"]
-    oh = {"Authorization": f"Bearer {other}"}
+    oh = register_owner()
     assert client.get(f"{H}/invoices/{inv['id']}", headers=oh).status_code == 404
     assert client.get(f"{H}/invoices", headers=oh).json()["total"] == 0
     assert client.post(f"{H}/payments", headers=oh, json={"invoice_id": inv["id"], "amount": "1", "reference": "x"}).status_code == 422
@@ -187,6 +189,7 @@ def test_nonfinite_invoice_amount_is_rejected(client, auth):
     assert result.status_code == 422
 
 
+@pytest.mark.storage_compat
 def test_stale_settlement_approval_cannot_overwrite_reconciliation(client, auth):
     inv = make_invoice(client, auth)
     path = f"{H}/cases/{inv['case_id']}"
@@ -287,13 +290,13 @@ def test_recovery_follow_up_waits_for_seven_days_and_checks_for_reply(client, au
     assert client.post(f"{path}/run", headers=auth).json()["reminder"]["status"] == "already_sent"
 
 
-def test_approval_expiry_replay_and_workspace_isolation(client, auth):
+@pytest.mark.storage_compat
+def test_approval_expiry_replay_and_workspace_isolation(client, auth, register_owner):
     from datetime import datetime, timedelta, timezone
     from app import store
 
     inv = make_invoice(client, auth)
-    other_user = client.post(f"{H}/auth/register", json={"email": "other@example.com", "password": "another-password"})
-    other = {"Authorization": f"Bearer {other_user.json()['token']}"}
+    other = register_owner()
     case = f"{H}/cases/{inv['case_id']}"
     assert client.post(f"{case}/run", headers=other).status_code == 404
 
@@ -328,6 +331,7 @@ def test_expired_token_is_rejected_and_cors_requires_allowed_origin(client, auth
     assert client.get(f"{H}/invoices", headers=auth).status_code == 401
 
 
+@pytest.mark.storage_compat
 def test_sqlite_reopen_and_private_configuration(client, auth, monkeypatch):
     from app import store
     from app.core.config import settings

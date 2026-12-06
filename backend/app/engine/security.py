@@ -11,6 +11,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from pydantic import SecretStr
+
 # ---------------------------------------------------------------- injection
 _INJECTION_RULES = [
     ("override_instructions", "high", r"(ignore|disregard|forget|override)\s+(all\s+|any\s+|the\s+)?(previous|prior|above|earlier|system|your)\s+(instructions?|prompts?|rules?|polic(y|ies))"),
@@ -43,7 +45,7 @@ def is_malicious(findings: List[Dict[str, str]]) -> bool:
 # ---------------------------------------------------------------- redaction
 _SECRET_ENV = ("CRUSTDATA_API_KEY", "OLOSTEP_API_KEY", "N8N_WEBHOOK_SECRET", "SECRET_KEY",
                "SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_ANON_KEY", "RESEND_API_KEY", "RECOVERY_MODEL_API_KEY",
-               "GEMINI_API_KEY", "OPENAI_API_KEY")
+               "GEMINI_API_KEY", "OPENAI_API_KEY", "TURSO_AUTH_TOKEN")
 _PATTERNS = [re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-]{12,}"),
              re.compile(r"\bsk-[A-Za-z0-9]{16,}\b"),
              re.compile(r"(?i)(api[_-]?key|secret|token|password)\s*[=:]\s*\S{6,}")]
@@ -60,6 +62,8 @@ def redact(text: str) -> str:
                 val = getattr(settings, name, None)
             except Exception:
                 val = None
+        if isinstance(val, SecretStr):
+            val = val.get_secret_value()
         if val and len(str(val)) >= 8:
             text = text.replace(str(val), "[REDACTED]")
     for rx in _PATTERNS:

@@ -33,6 +33,7 @@ async def lifespan(_app: FastAPI):
         worker.cancel()
         with suppress(asyncio.CancelledError):
             await worker
+        store.close()
 
 
 app = FastAPI(

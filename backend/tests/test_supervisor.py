@@ -1,6 +1,7 @@
 import json
 
 import httpx
+import pytest
 
 from app import store
 from app.core.config import settings
@@ -59,6 +60,7 @@ def test_unregistered_model_tool_runs_fallback_without_financial_mutation(client
     assert client.get(f"{H}/invoices/{inv['id']}", headers=auth).json()["outstanding"] == inv["outstanding"]
 
 
+@pytest.mark.storage_compat
 def test_supervisor_resumes_persisted_checkpoint(client, auth, no_network, monkeypatch):
     from datetime import datetime, timedelta, timezone
 
