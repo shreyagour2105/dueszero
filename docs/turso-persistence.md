@@ -4,7 +4,7 @@ DuesZero defaults to Python's built-in SQLite driver. Set `DATABASE_BACKEND=turs
 
 ## Compatibility test
 
-Use an empty, disposable libSQL database for synthetic test writes. For hosted verification, create a Free libSQL database in Turso and issue a database-scoped read/write token. Set `DZ_TEST_TURSO_URL` and `DZ_TEST_TURSO_TOKEN` through the test shell's secret configuration. Production environment variables alone do not select the remote test database. The suite creates tables and synthetic records. It never clears the remote database.
+Prefer a disposable libSQL database for hosted verification. The suite creates uniquely named tables for each run and removes only those tables at teardown, so it can also use an existing database with schema-write permission. Set `DZ_TEST_TURSO_URL` and a database-scoped read/write `DZ_TEST_TURSO_TOKEN` through the test shell's secret configuration. Production environment variables alone do not select the test database.
 
 ```sh
 cd backend
@@ -18,7 +18,7 @@ The suite checks commits and visibility across two connections, nested savepoint
 
 ## Render Free and Vercel after hosted verification
 
-Create a Free Render Web Service manually from the reviewed experiment branch after the hosted tests pass. The repository's existing Render Blueprint targets a paid service with a disk, so use the settings below for the Free service.
+Use the [Render Free Blueprint](../render.yaml) from `main` after hosted verification. The Blueprint creates a free web service and stores application data in Turso. Check the workspace's included usage and billing settings before applying it. With no payment method, Render suspends free services or disables new builds when the applicable allowance is exhausted.
 
 | Setting | Value |
 | --- | --- |

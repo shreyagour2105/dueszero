@@ -15,27 +15,53 @@ from app.main import app  # noqa: E402
 
 def pytest_addoption(parser):
     parser.addoption("--turso-storage", action="store_true",
-                     help="Run marked storage tests against the dedicated DZ_TEST_TURSO_URL database")
+                     help="Run marked storage tests in uniquely named tables at DZ_TEST_TURSO_URL")
+
+
+@pytest.fixture(scope="session")
+def turso_test_tables():
+    from app.core.config import settings
+    from app.integrations import turso
+    from pydantic import SecretStr
+
+    url = os.environ.get("DZ_TEST_TURSO_URL")
+    if not url:
+        pytest.fail("--turso-storage requires DZ_TEST_TURSO_URL")
+    token = SecretStr(os.environ.get("DZ_TEST_TURSO_TOKEN", ""))
+    prefix = f"dztest_{uuid.uuid4().hex}_"
+    names = {name: prefix + name for name in (*store.TABLES, store.RECEIPTS_TABLE)}
+    yield url, token, names
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(settings, "TURSO_DATABASE_URL", url)
+        patch.setattr(settings, "TURSO_AUTH_TOKEN", token)
+        connection = turso.connect()
+        try:
+            for name in names.values():
+                connection.execute(f"DROP TABLE IF EXISTS {name}")
+        finally:
+            connection.close()
 
 
 @pytest.fixture()
 def db(tmp_path, monkeypatch, request):
     from app.core.config import settings
-    from pydantic import SecretStr
-
     remote = (request.config.getoption("--turso-storage")
               and request.node.get_closest_marker("storage_compat") is not None)
     monkeypatch.setattr(settings, "DATABASE_PATH", str(tmp_path / "t.db"))
     monkeypatch.setattr(settings, "DATABASE_BACKEND", "turso" if remote else "sqlite")
     if remote:
-        url = os.environ.get("DZ_TEST_TURSO_URL")
-        if not url:
-            pytest.fail("--turso-storage requires DZ_TEST_TURSO_URL for a disposable libSQL database")
+        url, token, names = request.getfixturevalue("turso_test_tables")
         monkeypatch.setattr(settings, "TURSO_DATABASE_URL", url)
-        monkeypatch.setattr(settings, "TURSO_AUTH_TOKEN", SecretStr(os.environ.get("DZ_TEST_TURSO_TOKEN", "")))
+        monkeypatch.setattr(settings, "TURSO_AUTH_TOKEN", token)
         monkeypatch.setattr(settings, "N8N_BASE_URL", None)
         monkeypatch.setattr(settings, "RECOVERY_MODEL_PROVIDER", "deterministic")
         monkeypatch.setattr(settings, "RECOVERY_MODEL_REQUIRED", False)
+        for table in vars(store).values():
+            if isinstance(table, store.Table):
+                monkeypatch.setattr(table, "name", names[table.name])
+        monkeypatch.setattr(store, "TABLES", [names[name] for name in store.TABLES])
+        monkeypatch.setattr(store, "RECEIPTS_TABLE", names[store.RECEIPTS_TABLE])
     store.init()
     try:
         yield

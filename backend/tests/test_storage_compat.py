@@ -16,7 +16,7 @@ def test_transaction_commit_savepoint_rollback_and_reopen(db):
     org = store.new_id()
     observer = (turso.connect() if settings.DATABASE_BACKEND == "turso"
                 else sqlite3.connect(settings.DATABASE_PATH, isolation_level=None))
-    count = "SELECT COUNT(*) FROM events WHERE org_id=?"
+    count = f"SELECT COUNT(*) FROM {store.events.name} WHERE org_id=?"
     try:
         with store.atomic():
             persisted = store.events.insert(org, {"marker": "persisted"})

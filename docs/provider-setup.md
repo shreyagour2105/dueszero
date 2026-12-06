@@ -44,7 +44,7 @@ Create an API key in the [Olostep account dashboard](https://www.olostep.com/das
 DZ_LIVE=1 .venv/bin/python -m pytest -q -rs tests/test_live_integrations.py -k olostep
 ```
 
-The test requests public markdown from `example.com`. [Olostep Scrape API](https://docs.olostep.com/features/scrapes)
+The test requests public markdown from IANA's Example Domains documentation. [Olostep Scrape API](https://docs.olostep.com/features/scrapes)
 
 ## n8n
 

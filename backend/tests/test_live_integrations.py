@@ -23,8 +23,8 @@ async def test_olostep_returns_public_markdown():
     client = OlostepClient()
     if not client.configured:
         pytest.skip("OLOSTEP_API_KEY unavailable")
-    result = await client.scrape("https://example.com")
-    assert "Example Domain" in result["markdown"]
+    result = await client.scrape("https://www.iana.org/help/example-domains")
+    assert "documentation purposes" in " ".join(result["markdown"].lower().split())
 
 
 async def test_n8n_acknowledges_signed_smoke_event():

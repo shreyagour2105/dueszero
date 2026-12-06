@@ -25,6 +25,7 @@ TABLES = [
     "events", "messages", "approvals", "evidence", "automations",
     "reports", "integration_log", "eval_runs", "settings", "recovery_runs",
 ]
+RECEIPTS_TABLE = "n8n_receipts"
 
 _lock = threading.RLock()
 _conn: sqlite3.Connection | LibSQLConnection | None = None
@@ -110,10 +111,11 @@ def init(path: Optional[str] = None) -> None:
                 )
                 connection.execute(f"CREATE INDEX IF NOT EXISTS ix_{table}_org ON {table}(org_id)")
             connection.execute(
-                "CREATE TABLE IF NOT EXISTS n8n_receipts (event_id TEXT PRIMARY KEY, event TEXT NOT NULL, "
+                f"CREATE TABLE IF NOT EXISTS {RECEIPTS_TABLE} (event_id TEXT PRIMARY KEY, event TEXT NOT NULL, "
                 "digest TEXT NOT NULL, expires_at INTEGER NOT NULL)"
             )
-            connection.execute("CREATE INDEX IF NOT EXISTS ix_n8n_receipts_expiry ON n8n_receipts(expires_at)")
+            connection.execute(f"CREATE INDEX IF NOT EXISTS ix_{RECEIPTS_TABLE}_expiry "
+                               f"ON {RECEIPTS_TABLE}(expires_at)")
         except BaseException:
             connection.close()
             raise
@@ -138,12 +140,12 @@ def accept_n8n_receipt(event_id: str, event: str, digest: str, expires_at: int, 
     """Record once across workers, and acknowledge only byte-identical retries."""
     with atomic():
         db = _db()
-        db.execute("DELETE FROM n8n_receipts WHERE expires_at < ?", (now,))
+        db.execute(f"DELETE FROM {RECEIPTS_TABLE} WHERE expires_at < ?", (now,))
         db.execute(
-            "INSERT INTO n8n_receipts VALUES (?, ?, ?, ?) ON CONFLICT(event_id) DO NOTHING",
+            f"INSERT INTO {RECEIPTS_TABLE} VALUES (?, ?, ?, ?) ON CONFLICT(event_id) DO NOTHING",
             (event_id, event, digest, expires_at),
         )
-        stored = db.execute("SELECT digest FROM n8n_receipts WHERE event_id = ?", (event_id,)).fetchone()
+        stored = db.execute(f"SELECT digest FROM {RECEIPTS_TABLE} WHERE event_id = ?", (event_id,)).fetchone()
         return stored[0] == digest
 
 

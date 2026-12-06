@@ -2,34 +2,37 @@ services:
   - type: web
     name: dueszero-api
     runtime: python
-    plan: starter
-    numInstances: 1
+    plan: free
     rootDir: backend
-    buildCommand: pip install -r requirements.txt
+    buildCommand: pip install -r requirements.txt -r requirements-turso.txt
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port "$PORT" --workers 1
     healthCheckPath: /health
-    disk:
-      name: dueszero-data
-      mountPath: /var/data
-      sizeGB: 1
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.12
       - key: ENVIRONMENT
         value: production
-      - key: DATABASE_PATH
-        value: /var/data/dueszero.db
+      - key: DATABASE_BACKEND
+        value: turso
+      - key: TURSO_DATABASE_URL
+        sync: false
+      - key: TURSO_AUTH_TOKEN
+        sync: false
       - key: SECRET_KEY
-        generateValue: true
+        sync: false
       - key: CORS_ORIGINS
         sync: false
       - key: RECOVERY_MODEL_PROVIDER
-        value: gemini
+        value: openai-compatible
+      - key: RECOVERY_MODEL_BASE_URL
+        value: https://generativelanguage.googleapis.com/v1beta/openai
       - key: LANGGRAPH_MODEL
         value: gemini-3.5-flash-lite
-      - key: GEMINI_API_KEY
+      - key: RECOVERY_MODEL_API_KEY
         sync: false
       - key: CRUSTDATA_API_KEY
+        sync: false
+      - key: OLOSTEP_API_KEY
         sync: false
       - key: N8N_BASE_URL
         sync: false
