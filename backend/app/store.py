@@ -1,0 +1,197 @@
+"""Persistent application state (SQLite, stdlib only).
+
+Every record is a JSON document scoped to an organisation (workspace).
+All reads/writes take ``org_id`` so workspace isolation is enforced here,
+not left to callers.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from app.core.config import settings
+
+TABLES = [
+    "users", "buyers", "invoices", "payments", "documents", "cases",
+    "events", "messages", "approvals", "evidence", "automations",
+    "reports", "integration_log", "eval_runs", "settings", "recovery_runs",
+]
+
+_lock = threading.RLock()
+_conn: Optional[sqlite3.Connection] = None
+_path: Optional[str] = None
+
+
+@contextmanager
+def serialized():
+    """Serialize a synchronous read/modify/write operation within this process."""
+    with _lock:
+        yield
+
+
+@contextmanager
+def atomic():
+    """Keep a group of dependent SQLite writes in one transaction."""
+    with _lock:
+        db = _db()
+        if db.in_transaction:
+            yield
+            return
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+
+
+@contextmanager
+def rollback_scope():
+    """Run synchronous benchmark operations and discard their writes."""
+    with _lock:
+        db = _db()
+        db.execute("SAVEPOINT benchmark")
+        try:
+            yield
+        finally:
+            db.execute("ROLLBACK TO benchmark")
+            db.execute("RELEASE benchmark")
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def new_id() -> str:
+    return uuid.uuid4().hex[:16]
+
+
+def init(path: Optional[str] = None) -> None:
+    """(Re)open the database. Tests pass ':memory:' or a temp path."""
+    global _conn, _path
+    with _lock:
+        if _conn is not None:
+            _conn.close()
+        _path = path or settings.DATABASE_PATH
+        if _path != ":memory:":
+            Path(_path).parent.mkdir(parents=True, exist_ok=True)
+        _conn = sqlite3.connect(_path, check_same_thread=False, isolation_level=None)
+        _conn.execute("PRAGMA busy_timeout = 5000")
+        _conn.execute("PRAGMA journal_mode = WAL")
+        for t in TABLES:
+            _conn.execute(
+                f"CREATE TABLE IF NOT EXISTS {t} (id TEXT PRIMARY KEY, org_id TEXT, "
+                f"seq INTEGER, created_at TEXT, data TEXT NOT NULL)"
+            )
+            _conn.execute(f"CREATE INDEX IF NOT EXISTS ix_{t}_org ON {t}(org_id)")
+        _conn.execute(
+            "CREATE TABLE IF NOT EXISTS n8n_receipts (event_id TEXT PRIMARY KEY, event TEXT NOT NULL, "
+            "digest TEXT NOT NULL, expires_at INTEGER NOT NULL)"
+        )
+        _conn.execute("CREATE INDEX IF NOT EXISTS ix_n8n_receipts_expiry ON n8n_receipts(expires_at)")
+
+
+def _db() -> sqlite3.Connection:
+    if _conn is None:
+        init()
+    return _conn  # type: ignore[return-value]
+
+
+def accept_n8n_receipt(event_id: str, event: str, digest: str, expires_at: int, now: int) -> bool:
+    """Record once across workers, and acknowledge only byte-identical retries."""
+    with atomic():
+        db = _db()
+        db.execute("DELETE FROM n8n_receipts WHERE expires_at < ?", (now,))
+        db.execute(
+            "INSERT INTO n8n_receipts VALUES (?, ?, ?, ?) ON CONFLICT(event_id) DO NOTHING",
+            (event_id, event, digest, expires_at),
+        )
+        stored = db.execute("SELECT digest FROM n8n_receipts WHERE event_id = ?", (event_id,)).fetchone()
+        return stored[0] == digest
+
+
+class Table:
+    def __init__(self, name: str):
+        assert name in TABLES
+        self.name = name
+
+    def insert(self, org_id: str, data: Dict[str, Any], id: Optional[str] = None) -> Dict[str, Any]:
+        rec = dict(data)
+        rec["id"] = id or new_id()
+        rec["org_id"] = org_id
+        rec.setdefault("created_at", now())
+        with _lock:
+            db = _db()
+            seq = db.execute(f"SELECT COALESCE(MAX(seq),0)+1 FROM {self.name}").fetchone()[0]
+            db.execute(
+                f"INSERT INTO {self.name}(id, org_id, seq, created_at, data) VALUES (?,?,?,?,?)",
+                (rec["id"], org_id, seq, rec["created_at"], json.dumps(rec, default=str)),
+            )
+        return rec
+
+    def get(self, id: str, org_id: Optional[str]) -> Optional[Dict[str, Any]]:
+        with _lock:
+            row = _db().execute(f"SELECT data FROM {self.name} WHERE id=?", (id,)).fetchone()
+        if not row:
+            return None
+        rec = json.loads(row[0])
+        if org_id is not None and rec.get("org_id") != org_id:
+            return None  # workspace isolation
+        return rec
+
+    def list(self, org_id: Optional[str], **filters: Any) -> List[Dict[str, Any]]:
+        q = f"SELECT data FROM {self.name}"
+        args: List[Any] = []
+        if org_id is not None:
+            q += " WHERE org_id=?"
+            args.append(org_id)
+        q += " ORDER BY seq"
+        with _lock:
+            rows = _db().execute(q, args).fetchall()
+        out = [json.loads(r[0]) for r in rows]
+        for k, v in filters.items():
+            out = [r for r in out if r.get(k) == v]
+        return out
+
+    def update(self, id: str, org_id: Optional[str], patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        with _lock:
+            rec = self.get(id, org_id)
+            if not rec:
+                return None
+            rec.update(patch)
+            rec["updated_at"] = now()
+            _db().execute(f"UPDATE {self.name} SET data=? WHERE id=?", (json.dumps(rec, default=str), id))
+        return rec
+
+    def delete(self, id: str, org_id: str) -> bool:
+        with _lock:
+            if not self.get(id, org_id):
+                return False
+            _db().execute(f"DELETE FROM {self.name} WHERE id=?", (id,))
+        return True
+
+
+users = Table("users")
+buyers = Table("buyers")
+invoices = Table("invoices")
+payments = Table("payments")
+documents = Table("documents")
+cases = Table("cases")
+events = Table("events")
+messages = Table("messages")
+approvals = Table("approvals")
+evidence = Table("evidence")
+automations = Table("automations")
+reports = Table("reports")
+integration_log = Table("integration_log")
+eval_runs = Table("eval_runs")
+settings_t = Table("settings")
+
+recovery_runs = Table("recovery_runs")

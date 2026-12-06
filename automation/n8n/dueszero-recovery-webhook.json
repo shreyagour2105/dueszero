@@ -1,0 +1,286 @@
+{
+  "name": "DuesZero Recovery Webhook Router",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "dueszero-reminder.sent",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "name": "Reminder Sent Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        240,
+        200
+      ],
+      "id": "3796f11a-0c44-47bc-9ddd-25da88cb7982"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "dueszero-case.disputed",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "name": "Case Disputed Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        240,
+        360
+      ],
+      "id": "28f85bbf-be56-488d-af09-c29b8aa59652"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "dueszero-approval.requested",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "name": "Approval Requested Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        240,
+        520
+      ],
+      "id": "3a4b2200-0820-41c3-8b79-ccd94d89f56d"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "dueszero-approval.decided",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "name": "Approval Decided Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        240,
+        680
+      ],
+      "id": "7bdea464-f516-428a-bd3c-c39e0912e2ac"
+    },
+    {
+      "id": "3ffa5107-d504-4412-be66-12bebcbc7372",
+      "name": "Validate reminder.sent",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        540,
+        200
+      ],
+      "parameters": {
+        "jsCode": "const { createHmac, timingSafeEqual } = require('crypto');\nconst request = $input.first().json;\nconst secret = $env.N8N_WEBHOOK_SECRET;\nconst signed = request.body?.signed;\nconst signature = request.headers?.['x-dueszero-signature'];\nconst reject = () => [{ json: { code: 401, accepted: false } }];\nif (!secret || typeof signed !== 'string' || typeof signature !== 'string' || !/^[0-9a-f]{64}$/.test(signature)) return reject();\nconst expected = createHmac('sha256', secret).update(signed).digest();\nif (!timingSafeEqual(expected, Buffer.from(signature, 'hex'))) return reject();\nlet event;\ntry { event = JSON.parse(signed); } catch { return reject(); }\nif (event.event !== \"reminder.sent\" || !Number.isSafeInteger(event.sent_at) || Math.abs(Date.now() / 1000 - event.sent_at) > 300\n    || typeof event.event_id !== 'string' || !event.payload || typeof event.payload !== 'object') return reject();\nreturn [{ json: { code: 200, accepted: true, event_id: event.event_id, event } }];"
+      }
+    },
+    {
+      "id": "1190332c-fcd4-4746-bb12-c7b2dcf5d933",
+      "name": "Acknowledge reminder.sent",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        840,
+        200
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json.accepted ? { accepted: true, event_id: $json.event_id } : { accepted: false } }}",
+        "options": {
+          "responseCode": "={{ $json.code }}"
+        }
+      }
+    },
+    {
+      "id": "dd5507f5-1c26-4d6f-92e3-1113336d6fae",
+      "name": "Validate case.disputed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        540,
+        360
+      ],
+      "parameters": {
+        "jsCode": "const { createHmac, timingSafeEqual } = require('crypto');\nconst request = $input.first().json;\nconst secret = $env.N8N_WEBHOOK_SECRET;\nconst signed = request.body?.signed;\nconst signature = request.headers?.['x-dueszero-signature'];\nconst reject = () => [{ json: { code: 401, accepted: false } }];\nif (!secret || typeof signed !== 'string' || typeof signature !== 'string' || !/^[0-9a-f]{64}$/.test(signature)) return reject();\nconst expected = createHmac('sha256', secret).update(signed).digest();\nif (!timingSafeEqual(expected, Buffer.from(signature, 'hex'))) return reject();\nlet event;\ntry { event = JSON.parse(signed); } catch { return reject(); }\nif (event.event !== \"case.disputed\" || !Number.isSafeInteger(event.sent_at) || Math.abs(Date.now() / 1000 - event.sent_at) > 300\n    || typeof event.event_id !== 'string' || !event.payload || typeof event.payload !== 'object') return reject();\nreturn [{ json: { code: 200, accepted: true, event_id: event.event_id, event } }];"
+      }
+    },
+    {
+      "id": "500b4c26-7788-48c4-87e4-fdd2efc5404d",
+      "name": "Acknowledge case.disputed",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        840,
+        360
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json.accepted ? { accepted: true, event_id: $json.event_id } : { accepted: false } }}",
+        "options": {
+          "responseCode": "={{ $json.code }}"
+        }
+      }
+    },
+    {
+      "id": "b18ba0b2-f64e-41e6-a212-f7bb35fad067",
+      "name": "Validate approval.requested",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        540,
+        520
+      ],
+      "parameters": {
+        "jsCode": "const { createHmac, timingSafeEqual } = require('crypto');\nconst request = $input.first().json;\nconst secret = $env.N8N_WEBHOOK_SECRET;\nconst signed = request.body?.signed;\nconst signature = request.headers?.['x-dueszero-signature'];\nconst reject = () => [{ json: { code: 401, accepted: false } }];\nif (!secret || typeof signed !== 'string' || typeof signature !== 'string' || !/^[0-9a-f]{64}$/.test(signature)) return reject();\nconst expected = createHmac('sha256', secret).update(signed).digest();\nif (!timingSafeEqual(expected, Buffer.from(signature, 'hex'))) return reject();\nlet event;\ntry { event = JSON.parse(signed); } catch { return reject(); }\nif (event.event !== \"approval.requested\" || !Number.isSafeInteger(event.sent_at) || Math.abs(Date.now() / 1000 - event.sent_at) > 300\n    || typeof event.event_id !== 'string' || !event.payload || typeof event.payload !== 'object') return reject();\nreturn [{ json: { code: 200, accepted: true, event_id: event.event_id, event } }];"
+      }
+    },
+    {
+      "id": "5cd31bea-f65d-432b-baa9-7e7db0dbc960",
+      "name": "Acknowledge approval.requested",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        840,
+        520
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json.accepted ? { accepted: true, event_id: $json.event_id } : { accepted: false } }}",
+        "options": {
+          "responseCode": "={{ $json.code }}"
+        }
+      }
+    },
+    {
+      "id": "d4a08c47-174f-4478-a53d-12ba639d4aee",
+      "name": "Validate approval.decided",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        540,
+        680
+      ],
+      "parameters": {
+        "jsCode": "const { createHmac, timingSafeEqual } = require('crypto');\nconst request = $input.first().json;\nconst secret = $env.N8N_WEBHOOK_SECRET;\nconst signed = request.body?.signed;\nconst signature = request.headers?.['x-dueszero-signature'];\nconst reject = () => [{ json: { code: 401, accepted: false } }];\nif (!secret || typeof signed !== 'string' || typeof signature !== 'string' || !/^[0-9a-f]{64}$/.test(signature)) return reject();\nconst expected = createHmac('sha256', secret).update(signed).digest();\nif (!timingSafeEqual(expected, Buffer.from(signature, 'hex'))) return reject();\nlet event;\ntry { event = JSON.parse(signed); } catch { return reject(); }\nif (event.event !== \"approval.decided\" || !Number.isSafeInteger(event.sent_at) || Math.abs(Date.now() / 1000 - event.sent_at) > 300\n    || typeof event.event_id !== 'string' || !event.payload || typeof event.payload !== 'object') return reject();\nreturn [{ json: { code: 200, accepted: true, event_id: event.event_id, event } }];"
+      }
+    },
+    {
+      "id": "78198e78-d022-491c-803c-986e96458518",
+      "name": "Acknowledge approval.decided",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        840,
+        680
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json.accepted ? { accepted: true, event_id: $json.event_id } : { accepted: false } }}",
+        "options": {
+          "responseCode": "={{ $json.code }}"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Reminder Sent Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate reminder.sent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate reminder.sent": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge reminder.sent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Case Disputed Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate case.disputed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate case.disputed": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge case.disputed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approval Requested Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate approval.requested",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate approval.requested": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge approval.requested",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approval Decided Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate approval.decided",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate approval.decided": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge approval.decided",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "meta": {
+    "notes": "Set the same N8N_WEBHOOK_SECRET in DuesZero and the n8n JavaScript runner. The workflow validates signed events before responding."
+  }
+}

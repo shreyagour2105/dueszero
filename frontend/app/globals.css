@@ -1,0 +1,76 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: "Geist", "Geist Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-primary: #193d32;
+  --color-primary-hover: #12302a;
+  --color-accent: #b9e36d;
+  --color-accent-soft: #eaf5d3;
+  --color-bg: #f7f8f5;
+  --color-surface: #ffffff;
+  --color-ink: #202723;
+  --color-muted: #69746c;
+  --color-line: #e1e5df;
+  --color-line-strong: #cdd3cb;
+  --color-warn: #8a5a00;
+  --color-warn-soft: #fbf1d9;
+  --color-danger: #a3322b;
+  --color-danger-soft: #f8e4e2;
+  --color-info: #245a73;
+  --color-info-soft: #e1eef3;
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+}
+
+html {
+  background: var(--color-bg);
+  color: var(--color-ink);
+  font-feature-settings: "tnum" 1, "cv11" 1;
+  -webkit-font-smoothing: antialiased;
+}
+
+body {
+  min-height: 100vh;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+}
+
+::selection {
+  background: var(--color-accent);
+  color: var(--color-primary);
+}
+
+@keyframes fade-in {
+  from { opacity: 0; transform: translateY(2px); }
+  to { opacity: 1; transform: none; }
+}
+.fade-in { animation: fade-in 160ms ease-out both; }
+
+@keyframes pulse-bar {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+.skeleton { background: var(--color-line); border-radius: 4px; animation: pulse-bar 1.2s ease-in-out infinite; }
+
+@media (prefers-reduced-motion: reduce) {
+  .fade-in, .skeleton { animation: none; }
+  * { transition-duration: 0.01ms !important; }
+}
+
+table.dz { width: 100%; border-collapse: collapse; }
+table.dz th {
+  text-align: left; font-weight: 500; font-size: 12px; color: var(--color-muted);
+  padding: 8px 12px; border-bottom: 1px solid var(--color-line); background: #fbfcfa; white-space: nowrap;
+}
+table.dz td { padding: 8px 12px; border-bottom: 1px solid var(--color-line); vertical-align: middle; }
+table.dz tbody tr:hover { background: #fafbf8; }
+table.dz td.num, table.dz th.num { text-align: right; font-variant-numeric: tabular-nums; }

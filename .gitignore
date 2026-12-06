@@ -1,0 +1,92 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+venv*/env/
+pip-log.txt
+pip-delete-this-directory.txt
+.tox/
+.coverage
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+*.log
+
+# Node
+node_modules/
+.next/
+out/
+*.log
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+
+# Environment
+.env
+.env.example
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Supabase
+supabase/.temp/
+
+# Build artifacts
+*.egg-info/
+dist/
+build/
+# Local dependencies and workspace records
+.venv/
+.pytest_cache/
+/backend/data/
+/data/
+
+# Environment variants and local integration artifacts
+.env.*
+!/backend/.env.template
+/backend/cache/
+!/.env.example
+*.env
+.envrc
+.netrc
+.npmrc
+.pypirc
+.vercel/
+.render/
+.aws/
+.ssh/
+credentials.json
+service-account*.json
+*.pem
+*.key
+*.p12
+*.pfx
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.pdf
+*.doc
+*.docx
+*.xls
+*.xlsx
+*.eml
+*.msg
+uploads/
+private/
+.agents/
+.codex/
