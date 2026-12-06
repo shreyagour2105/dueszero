@@ -95,7 +95,8 @@ def current_claims(authorization: Optional[str] = Header(default=None)) -> Dict[
 
 
 def current_user(data=Depends(current_claims)) -> Dict[str, Any]:
-    user = store.users.get(data["sub"], data["org"])
+    with store.committed_reads():
+        user = store.users.get(data["sub"], data["org"])
     if not user:
         raise HTTPException(status_code=401, detail="user no longer exists")
     return user

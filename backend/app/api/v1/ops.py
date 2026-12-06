@@ -35,6 +35,7 @@ def n8n_receipt(event: str, body: SignedRecoveryEvent,
 
 
 @router.get("/dashboard")
+@store.committed_reads()
 def dashboard(user=auth.CurrentUser):
     org = user["org_id"]
     invs = [invoice_view(i) for i in store.invoices.list(org)]

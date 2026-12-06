@@ -59,6 +59,7 @@ def test_pdf_survives_database_reopen_and_enforces_integrity(client, auth, regis
 def test_job_poll_reads_committed_status_while_worker_holds_write_lock(client, auth, monkeypatch):
     invoice = make_invoice(client, auth)
     accepted = client.post(f"{H}/cases/{invoice['case_id']}/run", headers=auth).json()
+    report = client.post(f"{H}/cases/{invoice['case_id']}/reports", headers=auth).json()
     entered = threading.Event()
     release = threading.Event()
 
@@ -75,6 +76,9 @@ def test_job_poll_reads_committed_status_while_worker_holds_write_lock(client, a
             assert entered.wait(3)
             poll = pool.submit(client.get, f"{H}/recovery/jobs/{accepted['id']}", headers=auth)
             assert poll.result(timeout=2).json()["status"] == "running"
+            for path in ("/dashboard", f"/cases/{invoice['case_id']}", f"/reports/{report['id']}/download"):
+                read = pool.submit(client.get, H + path, headers=auth)
+                assert read.result(timeout=2).status_code == 200
         finally:
             release.set()
         assert worker.result(timeout=3)

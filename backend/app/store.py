@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
@@ -31,10 +32,11 @@ RECEIPTS_TABLE = "n8n_receipts"
 
 _lock = threading.RLock()
 _conn: sqlite3.Connection | RemoteConnection | None = None
-_poll_lock = threading.Lock()
-_poll_conn: sqlite3.Connection | RemoteConnection | None = None
-_poll_path: str | None = None
-_poll_remote = False
+_reader_lock = threading.Lock()
+_reader_conn: sqlite3.Connection | RemoteConnection | None = None
+_reader_path: str | None = None
+_reader_remote = False
+_read_committed = ContextVar("read_committed", default=False)
 LOG = logging.getLogger("uvicorn.error")
 
 
@@ -108,7 +110,7 @@ def new_id() -> str:
 
 def init(path: Optional[str] = None) -> None:
     """Open the configured database, or an explicitly supplied SQLite file."""
-    global _conn, _poll_remote, _poll_path
+    global _conn, _reader_remote, _reader_path
     with serialized():
         close()
         remote = path is None and settings.DATABASE_BACKEND == "turso"
@@ -149,20 +151,20 @@ def init(path: Optional[str] = None) -> None:
         except BaseException:
             connection.close()
             raise
-        with _poll_lock:
+        with _reader_lock:
             _conn = connection
-            _poll_remote = remote
-            _poll_path = None if remote or local_path == ":memory:" else local_path
+            _reader_remote = remote
+            _reader_path = None if remote or local_path == ":memory:" else local_path
 
 
 def close() -> None:
-    global _conn, _poll_conn, _poll_path, _poll_remote
-    with serialized(), _poll_lock:
-        if _poll_conn is not None:
-            _poll_conn.close()
-            _poll_conn = None
-        _poll_path = None
-        _poll_remote = False
+    global _conn, _reader_conn, _reader_path, _reader_remote
+    with serialized(), _reader_lock:
+        if _reader_conn is not None:
+            _reader_conn.close()
+            _reader_conn = None
+        _reader_path = None
+        _reader_remote = False
         if _conn is not None:
             connection, _conn = _conn, None
             connection.close()
@@ -206,11 +208,10 @@ class Table:
         return rec
 
     def get(self, id: str, org_id: Optional[str]) -> Optional[Dict[str, Any]]:
-        with serialized():
-            row = _db().execute(f"SELECT data FROM {self.name} WHERE id=?", (id,)).fetchone()
-        if not row:
+        rows = _read_rows(f"SELECT data FROM {self.name} WHERE id=?", (id,))
+        if not rows:
             return None
-        rec = json.loads(row[0])
+        rec = json.loads(rows[0][0])
         if org_id is not None and rec.get("org_id") != org_id:
             return None  # workspace isolation
         return rec
@@ -222,8 +223,7 @@ class Table:
             q += " WHERE org_id=?"
             args.append(org_id)
         q += " ORDER BY seq"
-        with serialized():
-            rows = _db().execute(q, args).fetchall()
+        rows = _read_rows(q, args)
         out = [json.loads(r[0]) for r in rows]
         for k, v in filters.items():
             out = [r for r in out if r.get(k) == v]
@@ -276,10 +276,8 @@ def put_pdf(report_id: str, org: str, pdf: bytes) -> None:
 
 
 def get_pdf(report_id: str, org: str) -> bytes | None:
-    with serialized():
-        row = _db().execute(f"SELECT data FROM {report_pdfs.name} WHERE id=? AND org_id=?",
-                            (report_id, org)).fetchone()
-    return bytes(row[0]) if row else None
+    rows = _read_rows(f"SELECT data FROM {report_pdfs.name} WHERE id=? AND org_id=?", (report_id, org))
+    return bytes(rows[0][0]) if rows else None
 
 
 
@@ -299,30 +297,45 @@ def find_jobs(statuses: tuple[str, ...], *, org: str | None = None, kind: str | 
         return [json.loads(row[0]) for row in _db().execute(sql, params).fetchall()]
 
 
+@contextmanager
+def committed_reads():
+    """Read published data without waiting on the application writer."""
+    token = _read_committed.set(True)
+    try:
+        yield
+    finally:
+        _read_committed.reset(token)
+
+
+def _read_rows(query: str, params=()):
+    global _reader_conn
+    if _read_committed.get():
+        if not _reader_lock.acquire(timeout=2):
+            raise StoreBusy("Timed out waiting for the read connection")
+        try:
+            if _reader_conn is None:
+                if _reader_remote:
+                    from app.integrations import turso
+
+                    _reader_conn = turso.connect()
+                elif _reader_path is not None:
+                    uri = Path(_reader_path).resolve().as_uri() + "?mode=ro"
+                    _reader_conn = sqlite3.connect(uri, uri=True, check_same_thread=False, timeout=2)
+            if _reader_conn is not None:
+                return _reader_conn.execute(query, params).fetchall()
+        finally:
+            _reader_lock.release()
+    # In-memory SQLite databases have no separate reader connection.
+    with serialized():
+        return _db().execute(query, params).fetchall()
+
+
 def poll_job(user_id: str, org: str, job_id: str) -> tuple[bool, dict | None]:
     """Authenticate and read a committed job snapshot outside the writer lock."""
-    global _poll_conn
     query = (
         f"SELECT j.data FROM {users.name} u LEFT JOIN {jobs.name} j ON j.id = ? AND j.org_id = u.org_id "
         "WHERE u.id = ? AND u.org_id = ?"
     )
-    if not _poll_lock.acquire(timeout=2):
-        raise StoreBusy("Timed out waiting for the polling connection")
-    try:
-        if _poll_conn is None:
-            if _poll_remote:
-                from app.integrations import turso
-
-                _poll_conn = turso.connect()
-            elif _poll_path is not None:
-                uri = Path(_poll_path).resolve().as_uri() + "?mode=ro"
-                _poll_conn = sqlite3.connect(uri, uri=True, check_same_thread=False, timeout=2)
-        if _poll_conn is not None:
-            row = _poll_conn.execute(query, (job_id, user_id, org)).fetchone()
-            return (row is not None, json.loads(row[0]) if row and row[0] else None)
-    finally:
-        _poll_lock.release()
-    # In-memory SQLite databases have no separate reader connection.
-    with serialized():
-        row = _db().execute(query, (job_id, user_id, org)).fetchone()
-    return (row is not None, json.loads(row[0]) if row and row[0] else None)
+    with committed_reads():
+        rows = _read_rows(query, (job_id, user_id, org))
+    return (bool(rows), json.loads(rows[0][0]) if rows and rows[0][0] else None)

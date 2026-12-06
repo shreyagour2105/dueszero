@@ -49,6 +49,7 @@ def list_cases(user=auth.CurrentUser):
 
 
 @router.get("/cases/{case_id}")
+@store.committed_reads()
 def get_case(case_id: str, user=auth.CurrentUser):
     org = user["org_id"]
     c = _case(user, case_id)
@@ -66,6 +67,7 @@ def get_case(case_id: str, user=auth.CurrentUser):
 
 
 @router.get("/cases/{case_id}/graph")
+@store.committed_reads()
 def evidence_graph(case_id: str, user=auth.CurrentUser):
     org = user["org_id"]
     c = _case(user, case_id)
@@ -214,6 +216,7 @@ def list_reports(user=auth.CurrentUser):
 
 
 @router.get("/reports/{report_id}/download")
+@store.committed_reads()
 def download(report_id: str, user=auth.CurrentUser):
     r = store.reports.get(report_id, user["org_id"])
     if r is None:
