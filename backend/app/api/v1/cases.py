@@ -106,7 +106,10 @@ class ReminderIn(BaseModel):
 async def reminder(case_id: str, body: ReminderIn, user=auth.CurrentUser):
     c = _case(user, case_id)
     msg = _guard(lambda: CommunicationAgent.send_reminder(user["org_id"], c, body.tone))
-    await notify_n8n(user["org_id"], case_id, "reminder.sent", {"case_id": case_id})
+    from app.integrations import email
+    msg = await email.deliver(user["org_id"], msg)
+    if msg.get("delivery_status") in {"simulated", "accepted"}:
+        await notify_n8n(user["org_id"], case_id, "reminder.sent", {"case_id": case_id, "simulated": msg["delivery_status"] == "simulated"})
     return msg
 
 
@@ -119,7 +122,10 @@ async def buyer_message(case_id: str, body: BuyerMessageIn, user=auth.CurrentUse
     """Simulate an inbound buyer reply. Disputes are opened and the plan adapted automatically."""
     org = user["org_id"]
     c = _case(user, case_id)
-    res = _guard(lambda: CommunicationAgent.receive_buyer_message(org, c, body.text))
+    try:
+        res = await CommunicationAgent.receive_buyer_message_async(org, c, body.text)
+    except Invalid as error:
+        raise HTTPException(status_code=422, detail=str(error))
     cls = res["classification"]
     actions = []
     if cls["injection_findings"]:
@@ -130,6 +136,8 @@ async def buyer_message(case_id: str, body: BuyerMessageIn, user=auth.CurrentUse
         PlanningAgent.build_plan(org, store.cases.get(case_id, org), "buyer raised a dispute")
         await notify_n8n(org, case_id, "case.disputed", {"case_id": case_id})
         actions.append("dispute_opened_plan_adapted")
+    if cls.get("settlement_requires_review"):
+        return {**res, "actions": [*actions, "settlement_requires_review"]}
     if cls["offered_amount"] or cls["requested_discount_pct"]:
         try:
             ev = NegotiationAgent.evaluate(org, store.cases.get(case_id, org), offered_amount=cls["offered_amount"],
@@ -166,6 +174,14 @@ async def settlement(case_id: str, body: SettlementIn, user=auth.CurrentUser):
     if res["decision"] == "approval_required":
         await notify_n8n(user["org_id"], case_id, "approval.requested", {"case_id": case_id, "approval_id": res["approval_id"]})
     return res
+
+
+@router.post("/cases/{case_id}/settlement/reconcile-legacy")
+def reconcile_legacy_settlement(case_id: str, user=auth.CurrentUser):
+    _case(user, case_id)
+    if user["role"] != "owner":
+        raise HTTPException(status_code=403, detail="workspace owner permission required")
+    return _guard(lambda: NegotiationAgent.reconcile_legacy_settlement(user["org_id"], case_id, user["email"]))
 
 
 @router.get("/approvals")

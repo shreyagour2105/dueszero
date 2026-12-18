@@ -13,7 +13,7 @@ export default function CaseWorkspace({ params }: { params: Promise<{ id: string
   return <CaseWorkspaceContent key={id} id={id} />;
 }
 
-type RecoveryResult = { reminder: { status: string; rule?: string } | null; mode: string; in_progress?: boolean };
+type RecoveryResult = { reminder: { status: string; rule?: string; delivery?: string } | null; mode: string; in_progress?: boolean };
 
 function recoveryOutcome(result: RecoveryResult) {
   if (result.in_progress) return "A recovery review is already running.";
@@ -23,6 +23,10 @@ function recoveryOutcome(result: RecoveryResult) {
   };
   const outcomes: Record<string, string> = {
     simulated: "Reminder recorded on the simulated channel.",
+    accepted: "Reminder accepted by email provider; inbox delivery not verified.",
+    failed: reminder?.delivery ?? "Provider rejected the reminder.",
+    unknown: "Delivery outcome uncertain; check provider before retrying.",
+    queued: "Reminder queued for delivery.",
     case_on_hold: "The case is closed or waiting on a decision.",
     not_overdue: "The invoice is current.",
     already_sent: "An initial reminder is already on record.",
@@ -77,7 +81,7 @@ function CaseWorkspaceContent({ id }: { id: string }) {
           </Button>
           <Button loading={busy === "inv"} onClick={() => act("inv", async () => { const r = await api.post<{ risk: { band: string } }>(`/cases/${id}/investigate`); return `Investigation complete. Buyer risk: ${r.risk.band}.`; })}>Investigate buyer</Button>
           <Button loading={busy === "plan"} onClick={() => act("plan", async () => { await api.post(`/cases/${id}/plan`); return "Recovery plan updated."; })}>Re-plan</Button>
-          <Button loading={busy === "rem"} onClick={() => act("rem", async () => { await api.post(`/cases/${id}/reminders`, { tone: inv.days_overdue > 45 ? "firm" : "courteous" }); return "Authorised reminder sent on the simulated channel."; })}>Send reminder</Button>
+          <Button loading={busy === "rem"} onClick={() => act("rem", async () => { const result = await api.post<{ delivery: string }>(`/cases/${id}/reminders`, { tone: inv.days_overdue > 45 ? "firm" : "courteous" }); return result.delivery; })}>Send reminder</Button>
           <Button variant="primary" loading={busy === "rep"} onClick={() => act("rep", async () => { const r = await api.post<{ id: string }>(`/cases/${id}/reports`); await downloadFile(`/reports/${r.id}/download`, `dueszero-evidence-${id}.pdf`); return "Evidence report generated and downloaded."; })}><Download className="size-3.5" aria-hidden />Evidence report</Button>
         </>} />
       {recovery.status && <p className="mb-2 text-[13px] text-muted" aria-live="polite">{recovery.status}</p>}
@@ -86,13 +90,16 @@ function CaseWorkspaceContent({ id }: { id: string }) {
       {note && <div className="mb-4"><Notice tone={note.tone}>{note.text}</Notice></div>}
       {pending.length > 0 && <div className="mb-4"><Notice tone="warn">{pending.length} decision(s) need your approval. Open the Approvals tab.</Notice></div>}
 
-      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 mb-5">
-        {[["Invoice amount", inr(inv.amount)], ["Received", inr(inv.paid_amount)], ["Outstanding", inr(inv.outstanding)], ["Statutory interest", inr(data.interest.interest)], ["Plan version", `v${c.plan_version}`]].map(([k, v]) => (
+      <div className="grid grid-cols-2 lg:grid-cols-6 gap-3 mb-5">
+        {[["Invoice amount", inr(inv.amount)], ["Received", inr(inv.paid_amount)], ["Waived", inr(inv.waived_amount ?? "0")], ["Outstanding", inr(inv.outstanding)], ["Statutory interest", inr(data.interest.interest)], ["Plan version", `v${c.plan_version}`]].map(([k, v]) => (
           <div key={k} className="bg-surface border border-line rounded-lg px-4 py-3"><p className="text-xs text-muted">{k}</p><p className="text-[18px] font-semibold tabular-nums mt-0.5">{v}</p></div>
         ))}
       </div>
-      {c.settlement && <div className="mb-4"><Notice tone="good">Settlement agreed: {inr(c.settlement.amount)} ({c.settlement.discount_pct.toFixed(1)}% discount), {c.settlement.auto_approved ? "within policy" : `approved by ${c.settlement.approved_by}`}.</Notice></div>}
+      {c.settlement && <div className="mb-4"><Notice tone="good">Settlement agreed: {inr(c.settlement.amount)} ({c.settlement.discount_pct.toFixed(1)}% discount), {c.settlement.auto_approved ? "within policy" : `approved by ${c.settlement.approved_by}`}.{inv.settlement_remaining !== undefined && <> Settlement payment remaining: {inr(inv.settlement_remaining)}. The agreed waiver is posted once the settlement is fully paid.</>}</Notice></div>}
 
+      {c.status === "settlement_agreed" && c.settlement && inv.settlement_remaining === undefined &&
+        <div className="mb-4"><Notice tone="warn">This older agreement needs reconciliation against its original approval and confirmed bank payments.</Notice>
+          <Button loading={busy === "legacy"} onClick={() => act("legacy", async () => { await api.post(`/cases/${id}/settlement/reconcile-legacy`); return "Historical settlement reconciled."; })}>Reconcile legacy settlement</Button></div>}
       {c.settlement?.installments && (
         <ul className="mb-4 text-[13px] space-y-1" aria-label="Agreed installments">
           {c.settlement.installments.map((item) => <li key={item.due_date}>{date(item.due_date)} · {inr(item.amount)}</li>)}

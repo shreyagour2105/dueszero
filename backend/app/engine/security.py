@@ -99,7 +99,7 @@ TOOLS: Dict[str, ToolSpec] = {t.name: t for t in [
     ToolSpec("olostep_scrape", "investigation", "low", False, "Retrieve public business evidence via Olostep"),
     ToolSpec("msmed_interest", "compliance", "low", False, "Statutory interest per MSMED Act"),
     ToolSpec("build_recovery_plan", "planning", "low", False, "Create staged recovery plan"),
-    ToolSpec("send_reminder", "communication", "moderate", True, "Send an authorised reminder (simulated channel)"),
+    ToolSpec("send_reminder", "communication", "moderate", True, "Queue an authorised reminder (simulation or opt-in delivery)"),
     ToolSpec("classify_buyer_message", "communication", "low", False, "Classify buyer reply (dispute, promise, ack)"),
     ToolSpec("evaluate_settlement", "negotiation", "moderate", False, "Evaluate a settlement proposal against policy"),
     ToolSpec("create_approval_request", "negotiation", "high", True, "Escalate decision to the owner"),

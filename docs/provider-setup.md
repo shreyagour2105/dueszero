@@ -9,6 +9,7 @@ FastAPI reads `backend/.env` when it starts. Process environment variables take 
 | `gemini` | `GEMINI_API_KEY`, `LANGGRAPH_MODEL` | Fixed at `https://generativelanguage.googleapis.com/v1beta/openai/chat/completions`. |
 | `openai` | `OPENAI_API_KEY` or `RECOVERY_MODEL_API_KEY`, plus `LANGGRAPH_MODEL` | Defaults to `https://api.openai.com/v1/chat/completions`. `RECOVERY_MODEL_BASE_URL` overrides the base. |
 | `openai-compatible` | `RECOVERY_MODEL_BASE_URL`, `RECOVERY_MODEL_API_KEY`, `LANGGRAPH_MODEL` | DuesZero appends `/chat/completions` to the base URL. Select a model and endpoint that support function tools. |
+| `auto` (default) | Explicit `LANGGRAPH_MODEL` and configured provider credentials | Chooses compatible endpoint/key, Gemini, or OpenAI in that order; rules when unconfigured. |
 | `deterministic` | No provider credentials | Local deterministic LangGraph execution. |
 
 Set `RECOVERY_MODEL_REQUIRED=true` when you want recovery to return HTTP 503 on missing configuration or a failed model tool call. With it unset or false, missing credentials or a provider failure result in labelled deterministic fallback. A successful configured run returns `mode: llm_supervised`, and the supervisor writes the validated tool name to case activity. Recovery decisions and tool execution run in DuesZero.
@@ -83,3 +84,14 @@ bash keploy/record-replay.sh
 ```
 
 The runner drives API traffic into Keploy and uses separate temporary databases for recording and replay. `KEPLOY_TEST_PORT` defaults to 48182. [Keploy record and replay](https://keploy.io/docs/server/install/)
+
+
+## Real reminder email (Resend)
+
+Set `RESEND_API_KEY` and `RESEND_FROM_EMAIL` in backend secrets (the sender must be verified by Resend). In Settings, an owner explicitly enables real emails; they are disabled by default. Use an independently verified buyer email supplied by the owner when creating an invoice. Imported document emails are only suggestions. No synthetic demo can send mail, even in live AI mode.
+
+A policy-approved message is committed before sending; dispatch rechecks the current case, recipient, settings, and reminder cap. The request uses a stable message-specific idempotency key. Provider acceptance, failure, and uncertain outcomes are recorded separately. Acceptance does not establish inbox delivery. Do not retry an uncertain send without checking the provider. The system never automatically replays an interrupted dispatch.
+
+## Settlement accounting and historical repair
+
+A fulfilled discount posts a separate non-cash waiver only when the agreed payment total has been received. Partial installments keep the case open, and payments exceeding the agreed remaining amount are rejected. Older accepted settlements display an owner-only reconciliation action in the case workspace. It uses the persisted approval/evaluation and confirmed payment records; ambiguous histories are rejected without changing records. Existing historical PDFs remain immutable; generate a new report after reconciliation.

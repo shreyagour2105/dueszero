@@ -22,7 +22,7 @@ export default function Reconciliation() {
     const er: Record<string, string> = {};
     if (!v.invoice_id) er.invoice_id = "Select an invoice.";
     if (!/^\d+(\.\d{1,2})?$/.test(v.amount) || Number(v.amount) <= 0) er.amount = "Enter a positive amount.";
-    else if (sel && Number(v.amount) > Number(sel.outstanding)) er.amount = `Exceeds outstanding ${inr(sel.outstanding)}.`;
+    else if (sel && Number(v.amount) > Number(sel.settlement_remaining ?? sel.outstanding)) er.amount = `Exceeds payable balance ${inr(sel.settlement_remaining ?? sel.outstanding)}.`;
     if (!v.reference.trim()) er.reference = "Bank reference (UTR) is required.";
     if (v.payment_date > new Date().toISOString().slice(0, 10)) er.payment_date = "Cannot be in the future.";
     setErrs(er);
@@ -46,10 +46,10 @@ export default function Reconciliation() {
             <Field label="Invoice" error={errs.invoice_id}>{(id) => (
               <Select id={id} value={v.invoice_id} onChange={set("invoice_id")}>
                 <option value="">Select invoice</option>
-                {open.map((i) => <option key={i.id} value={i.id}>{i.invoice_number} · {i.buyer_name} · {inr(i.outstanding, true)} due</option>)}
+                {open.map((i) => <option key={i.id} value={i.id}>{i.invoice_number} · {i.buyer_name} · {inr(i.settlement_remaining ?? i.outstanding, true)} due</option>)}
               </Select>)}
             </Field>
-            {sel && <p className="text-xs text-muted -mt-1">Outstanding before this payment: <span className="font-medium text-ink">{inr(sel.outstanding)}</span></p>}
+            {sel && <p className="text-xs text-muted -mt-1">Outstanding before this payment: <span className="font-medium text-ink">{inr(sel.outstanding)}</span>{sel.settlement_remaining !== undefined && <> · Agreed settlement payment remaining: {inr(sel.settlement_remaining)}</>}</p>}
             <Field label="Amount (INR)" error={errs.amount}>{(id) => <Input id={id} inputMode="decimal" value={v.amount} onChange={set("amount")} placeholder="35000.00" />}</Field>
             <Field label="Bank reference (UTR)" error={errs.reference}>{(id) => <Input id={id} value={v.reference} onChange={set("reference")} />}</Field>
             <Field label="Payment date" error={errs.payment_date}>{(id) => <Input id={id} type="date" value={v.payment_date} onChange={set("payment_date")} />}</Field>

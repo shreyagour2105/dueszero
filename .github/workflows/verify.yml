@@ -25,3 +25,21 @@ jobs:
         working-directory: frontend
       - run: npm run lint && npm run build && npx --no-install tsc --noEmit
         working-directory: frontend
+
+      - run: npm install --prefix .smoke playwright@1.62.1
+      - run: .smoke/node_modules/.bin/playwright install --with-deps chromium
+      - name: Browser regression (disposable SQLite)
+        env:
+          RECOVERY_MODEL_PROVIDER: deterministic
+          DATABASE_PATH: /tmp/dueszero-ci.db
+          PLAYWRIGHT_MODULE: ${{ github.workspace }}/.smoke/node_modules/playwright
+        run: |
+          (cd backend && python -m uvicorn app.main:app --host 127.0.0.1 --port 8000) > /tmp/api.log 2>&1 &
+          API_PID=$!
+          (cd frontend && npm run start -- --hostname 127.0.0.1 --port 3000) > /tmp/frontend.log 2>&1 &
+          FRONT_PID=$!
+          trap 'kill "$API_PID" "$FRONT_PID" 2>/dev/null || true' EXIT
+          for url in http://127.0.0.1:8000/ready http://127.0.0.1:3000/; do
+            curl --fail --retry 15 --retry-connrefused --retry-delay 2 "$url"
+          done
+          node scripts/browser-smoke.cjs

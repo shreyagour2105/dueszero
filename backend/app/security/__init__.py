@@ -1,1 +1,0 @@
-"""Security gateway for DuesZero application."""

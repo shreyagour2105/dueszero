@@ -1,6 +1,7 @@
 """Document ingestion: validate, scan for injection, extract, and quarantine."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from typing import Any, Dict, Optional
 
@@ -24,7 +25,7 @@ _RULE_TOOL = {
 }
 
 
-def ingest(org: str, filename: str, data: bytes) -> Dict[str, Any]:
+def _read(filename: str, data: bytes) -> tuple[str, str]:
     name = (filename or "").strip()
     ext = "." + name.rsplit(".", 1)[-1].lower() if "." in name else ""
     if ext not in ALLOWED:
@@ -40,6 +41,11 @@ def ingest(org: str, filename: str, data: bytes) -> Dict[str, Any]:
     if not text.strip():
         raise Invalid("no extractable text found in document")
 
+    return name, text
+
+
+def ingest(org: str, filename: str, data: bytes, *, prepared=None, model_fields=None, extraction_mode="deterministic") -> Dict[str, Any]:
+    name, text = prepared or _read(filename, data)
     doc_id = store.new_id()
     scan = ComplianceAgent.scan_document(org, None, text, extra={"document_id": doc_id})
     blocked = []
@@ -51,17 +57,42 @@ def ingest(org: str, filename: str, data: bytes) -> Dict[str, Any]:
                 seen.add(tool)
                 res = attempt_tool_from_document(org, None, tool, {"document_id": doc_id})
                 blocked.append({"rule": f["rule"], "attempted_tool": tool, "snippet": f["snippet"], **res})
-    fields = ReconciliationAgent.extract(org, text)
+    fields = ReconciliationAgent.extract(org, text, model_fields=model_fields if not scan["malicious"] else None)
+    fields["extraction_mode"] = "deterministic" if scan["malicious"] else extraction_mode
     doc = store.documents.insert(org, {
         "filename": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
         "text_preview": text[:4000], "extracted": fields, "findings": scan["findings"],
         "quarantined": scan["malicious"], "blocked_actions": blocked,
-        "status": "quarantined" if scan["malicious"] else ("needs_review" if fields["missing_fields"] else "extracted"),
+        "status": "quarantined" if scan["malicious"] else ("needs_review" if fields["missing_fields"] or model_fields is not None else "extracted"),
         "invoice_id": None}, id=doc_id)
     log_event(org, None, "compliance", "document_ingest", "blocked" if scan["malicious"] else "ok",
               f"{name}: {'QUARANTINED, ' + str(len(blocked)) + ' embedded instruction(s) rejected' if scan['malicious'] else 'accepted'}",
               {"document_id": doc["id"], "blocked": blocked}, "high" if scan["malicious"] else "low")
     return doc
+
+
+async def ingest_async(org: str, filename: str, data: bytes) -> Dict[str, Any]:
+    from app.engine.security import scan_for_injection
+    from app.workflows import structured, supervisor
+
+    prepared = await asyncio.to_thread(_read, filename, data)
+    _, text = prepared
+    fields = None
+    mode = supervisor.mode()
+    if mode == "llm_supervised" and not scan_for_injection(text):
+        try:
+            # Bound the external request; documents exceeding the model budget use local parsing.
+            if len(text) > 24000:
+                raise ValueError("document exceeds model text budget")
+            fields = await structured.invoice(text)
+        except structured.FAILURES:
+            mode = "deterministic_fallback"
+    elif mode == "llm_supervised":
+        mode = "deterministic"
+    if fields is not None:
+        mode = "llm_supervised"
+    return await asyncio.to_thread(ingest, org, filename, data, prepared=prepared,
+                                   model_fields=fields, extraction_mode=mode)
 
 
 @store.atomic()

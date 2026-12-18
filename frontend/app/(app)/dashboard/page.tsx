@@ -26,6 +26,7 @@ export default function DashboardPage() {
           <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
             <Stat label="Invoiced" value={inr(data.totals.invoiced, true)} sub={`${data.counts.invoices} invoices`} />
             <Stat label="Recovered" value={inr(data.totals.recovered, true)} tone="good" sub="Confirmed payments" />
+            <Stat label="Waived" value={inr(data.totals.waived ?? "0", true)} sub="Non-cash settlement reductions" />
             <Stat label="Outstanding" value={inr(data.totals.outstanding, true)} />
             <Stat label="Overdue, undisputed" value={inr(data.totals.overdue, true)} tone={Number(data.totals.overdue) > 0 ? "bad" : undefined} />
             <Stat label="Disputed" value={inr(data.totals.disputed, true)} sub={`${data.counts.pending_approvals} approval(s) waiting`} />

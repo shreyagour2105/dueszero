@@ -29,13 +29,13 @@ export default function Receivables() {
         {data && !data.items.length && <Empty title={q || status ? "No invoices match" : "No invoices yet"} body={q || status ? "Adjust the filters." : "Add an invoice or upload one from Documents."} />}
         {data && data.items.length > 0 && (
           <table className="dz">
-            <thead><tr><th>Invoice</th><th>Buyer</th><th>Due</th><th className="num">Amount</th><th className="num">Received</th><th className="num">Outstanding</th><th className="num">Overdue</th><th>Status</th></tr></thead>
+            <thead><tr><th>Invoice</th><th>Buyer</th><th>Due</th><th className="num">Amount</th><th className="num">Received</th><th className="num">Waived</th><th className="num">Outstanding</th><th className="num">Overdue</th><th>Status</th></tr></thead>
             <tbody>
               {data.items.map((i) => (
                 <tr key={i.id}>
                   <td className="font-medium">{i.case_id ? <Link className="text-primary underline underline-offset-2" href={`/cases/${i.case_id}`}>{i.invoice_number}</Link> : i.invoice_number}</td>
                   <td>{i.buyer_name}</td><td>{date(i.due_date)}</td>
-                  <td className="num">{inr(i.amount)}</td><td className="num">{inr(i.paid_amount)}</td><td className="num font-medium">{inr(i.outstanding)}</td>
+                  <td className="num">{inr(i.amount)}</td><td className="num">{inr(i.paid_amount)}</td><td className="num">{inr(i.waived_amount ?? "0")}</td><td className="num font-medium">{inr(i.outstanding)}</td>
                   <td className="num">{i.days_overdue ? `${i.days_overdue} d` : "-"}</td><td><StatusBadge status={i.status} /></td>
                 </tr>
               ))}
@@ -49,7 +49,7 @@ export default function Receivables() {
 }
 
 function NewInvoice({ open, onClose, onDone }: { open: boolean; onClose: () => void; onDone: () => void }) {
-  const blank = { invoice_number: "", buyer_name: "", buyer_domain: "", amount: "", issue_date: "", due_date: "" };
+  const blank = { invoice_number: "", buyer_name: "", buyer_domain: "", buyer_email: "", amount: "", issue_date: "", due_date: "" };
   const [v, setV] = useState(blank);
   const [errs, setErrs] = useState<Record<string, string>>({});
   const [formErr, setFormErr] = useState("");
@@ -67,7 +67,7 @@ function NewInvoice({ open, onClose, onDone }: { open: boolean; onClose: () => v
     setErrs(er);
     if (Object.keys(er).length) return;
     setBusy(true);
-    try { await api.post("/invoices", { ...v, buyer_domain: v.buyer_domain || null }); setV(blank); onDone(); }
+    try { await api.post("/invoices", { ...v, buyer_domain: v.buyer_domain || null, buyer_email: v.buyer_email.trim() || null }); setV(blank); onDone(); }
     catch (x) { setFormErr((x as ApiError).message); } finally { setBusy(false); }
   }
   return (
@@ -76,6 +76,7 @@ function NewInvoice({ open, onClose, onDone }: { open: boolean; onClose: () => v
         {formErr && <p role="alert" className="text-xs text-danger">{formErr}</p>}
         <Field label="Invoice number" error={errs.invoice_number}>{(id) => <Input id={id} value={v.invoice_number} onChange={set("invoice_number")} />}</Field>
         <Field label="Buyer name" error={errs.buyer_name}>{(id) => <Input id={id} value={v.buyer_name} onChange={set("buyer_name")} />}</Field>
+        <Field label="Buyer email (optional)" hint="Use the verified accounts address for real reminders.">{(id) => <Input id={id} type="email" value={v.buyer_email} onChange={set("buyer_email")} />}</Field>
         <Field label="Buyer domain (optional)" hint="Used for company verification.">{(id) => <Input id={id} value={v.buyer_domain} onChange={set("buyer_domain")} placeholder="example.com" />}</Field>
         <Field label="Amount (INR)" error={errs.amount}>{(id) => <Input id={id} inputMode="decimal" value={v.amount} onChange={set("amount")} placeholder="120000.00" />}</Field>
         <div className="grid grid-cols-2 gap-3">

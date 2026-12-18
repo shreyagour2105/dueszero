@@ -101,8 +101,8 @@ def test_full_autonomous_recovery_flow(client, auth, no_network):
     names = {s["name"]: s for s in out["steps"]}
     failed = [s for s in out["steps"] if not s["ok"]]
     # The fixture verifies Crustdata but deliberately leaves Olostep unconfigured.
-    assert [step["name"] for step in failed] == ["Investigate buyer"]
-    assert "Olostep: not_configured" in failed[0]["summary"]
+    assert [step["name"] for step in failed] == ["AI supervisor", "Investigate buyer"]
+    assert "Olostep: not_configured" in failed[1]["summary"]
     assert not out["verified"] and out["awaiting_approval"]
     assert "₹85,000.00" in names["Reconcile partial payment"]["summary"]
     # case state
@@ -174,7 +174,7 @@ def test_integrations_report_honest_status(client, auth, monkeypatch):
 
     monkeypatch.setattr(settings, "OLOSTEP_API_KEY", None)
     items = {i["key"]: i for i in client.get(f"{H}/integrations", headers=auth).json()["items"]}
-    assert set(items) == {"crustdata", "olostep", "n8n", "keploy", "supervisor"}
+    assert set(items) == {"crustdata", "olostep", "n8n", "keploy", "supervisor", "resend"}
     assert items["olostep"]["configured"] is False
 
 

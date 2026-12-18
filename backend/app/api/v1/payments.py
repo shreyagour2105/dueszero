@@ -40,4 +40,4 @@ def record_payment(body: PaymentIn, user=auth.CurrentUser):
         raise HTTPException(status_code=422, detail=str(e))
     except Denied as d:
         raise HTTPException(status_code=403, detail=d.decision.reason)
-    return {"payment": res["payment"], "outstanding": res["outstanding"], "invoice_status": res["invoice"]["status"]}
+    return {"payment": res["payment"], "outstanding": res["outstanding"], "invoice_status": res["invoice"]["status"], "waived_amount": res["invoice"].get("waived_amount", "0.00")}
