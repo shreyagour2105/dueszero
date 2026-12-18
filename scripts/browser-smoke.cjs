@@ -34,6 +34,7 @@ const dateOffset = days => new Date(Date.now() + days * 86400000).toISOString().
       await page.getByLabel('Due date').fill(dateOffset(-60));
       await page.getByRole('button', { name: 'Create invoice' }).click();
       await page.getByRole('link', { name: 'BROWSER-001' }).click();
+      await page.waitForURL(url => /^\/cases\/[^/]+$/.test(url.pathname));
       caseURL = new URL(page.url()).pathname;
       await page.getByRole('button', { name: 'Run recovery' }).click();
       await page.getByText('Reminder recorded on the simulated channel.', { exact: false }).waitFor();
@@ -64,8 +65,15 @@ const dateOffset = days => new Date(Date.now() + days * 86400000).toISOString().
         await invoice.selectOption(await option.getAttribute('value'));
         await page.getByLabel('Amount (INR)').fill('42000');
         await page.getByLabel('Bank reference (UTR)').fill(ref);
+        const paymentResponse = page.waitForResponse(response =>
+          response.url().endsWith('/api/v1/payments') && response.request().method() === 'POST');
         await page.getByRole('button', { name: 'Reconcile payment' }).click();
-        await page.getByText('Payment matched.', { exact: false }).waitFor();
+        const payment = await paymentResponse;
+        assert.equal(payment.status(), 201, await payment.text());
+        const result = await payment.json();
+        const remaining = ref === 'SETTLE-1' ? '78000.00' : '0.00';
+        assert.equal(result.outstanding, remaining, `Outstanding after ${ref}`);
+        await page.getByText(`Payment matched. Outstanding balance is now ${ref === 'SETTLE-1' ? '₹78,000.00' : '₹0.00'}`, { exact: false }).waitFor();
       }
       await page.goto(new URL(caseURL, origin).href);
       await page.getByText('Settlement payment remaining: ₹0.00', { exact: false }).waitFor();
