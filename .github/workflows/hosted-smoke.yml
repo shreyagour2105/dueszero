@@ -1,0 +1,29 @@
+name: Hosted synthetic smoke
+on:
+  workflow_dispatch:
+
+jobs:
+  hosted:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      FRONTEND_ORIGIN: https://dueszero-frontend.onrender.com
+      BACKEND_ORIGIN: https://dueszero-api.onrender.com
+      DEMO_ONLY: "1"
+      PLAYWRIGHT_MODULE: ${{ github.workspace }}/.smoke/node_modules/playwright
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: npm install --prefix .smoke playwright@1.62.1
+      - run: .smoke/node_modules/.bin/playwright install --with-deps chromium
+      # Warm free-tier services before exercising signup and the synthetic recovery job.
+      - run: |
+          curl --fail --retry 5 --retry-all-errors --retry-delay 5 --max-time 120 "$BACKEND_ORIGIN/health"
+          curl --fail --retry 5 --retry-all-errors --retry-delay 5 --max-time 120 "$FRONTEND_ORIGIN/"
+          python scripts/check-production.py "$FRONTEND_ORIGIN" "$BACKEND_ORIGIN"
+      - run: node scripts/browser-smoke.cjs

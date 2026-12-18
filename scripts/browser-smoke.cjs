@@ -47,15 +47,29 @@ const dateOffset = days => new Date(Date.now() + days * 86400000).toISOString().
       await page.getByText('dispute_hold', { exact: false }).waitFor();
       await page.getByRole('button', { name: 'Propose payment plan' }).click();
       await page.getByLabel('Installment 1 due date').fill(dateOffset(2));
-      await page.getByLabel('Installment 1 amount (INR)').fill('60000');
+      await page.getByLabel('Installment 1 amount (INR)').fill('42000');
       await page.getByLabel('Installment 2 due date').fill(dateOffset(32));
-      await page.getByLabel('Installment 2 amount (INR)').fill('60000');
+      await page.getByLabel('Installment 2 amount (INR)').fill('42000');
       await page.getByRole('button', { name: 'Request approval' }).click();
       await page.getByText('Payment plan submitted for owner approval.', { exact: true }).waitFor();
       await page.getByRole('list', { name: 'Proposed installments' }).waitFor();
       await page.getByRole('button', { name: 'Approve settlement' }).click();
       await page.getByText('Settlement agreed:', { exact: false }).waitFor();
       await page.getByRole('list', { name: 'Agreed installments' }).waitFor();
+      await page.getByRole('link', { name: 'Reconciliation', exact: true }).click();
+      for (const ref of ['SETTLE-1', 'SETTLE-2']) {
+        const invoice = page.getByLabel('Invoice', { exact: true });
+        const option = invoice.locator('option').filter({ hasText: 'BROWSER-001' });
+        await option.waitFor({ state: 'attached' });
+        await invoice.selectOption(await option.getAttribute('value'));
+        await page.getByLabel('Amount (INR)').fill('42000');
+        await page.getByLabel('Bank reference (UTR)').fill(ref);
+        await page.getByRole('button', { name: 'Reconcile payment' }).click();
+        await page.getByText('Payment matched.', { exact: false }).waitFor();
+      }
+      await page.goto(new URL(caseURL, origin).href);
+      await page.getByText('Settlement payment remaining: ₹0.00', { exact: false }).waitFor();
+      await page.getByText('₹36,000.00', { exact: true }).waitFor();
       const download = page.waitForEvent('download');
       await page.getByRole('button', { name: 'Evidence report' }).click();
       if (!(await download).suggestedFilename().endsWith('.pdf')) throw Error('Expected an evidence PDF');

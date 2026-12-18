@@ -125,12 +125,15 @@ def _invoice_evidence(org: str, case_id: str) -> Optional[Dict[str, Any]]:
 
 # ---------------------------------------------------------------- helpers
 def invoice_view(inv: Dict[str, Any]) -> Dict[str, Any]:
-    out = D(inv["amount"]) - D(inv.get("paid_amount", "0"))
+    out = max(Decimal(0), D(inv["amount"]) - D(inv.get("paid_amount", "0")) - D(inv.get("waived_amount", "0")))
     if inv["status"] in ("paid", "cancelled"):
         out = Decimal(0)
     due = parse_date(inv["due_date"])
     v = dict(inv)
     v["outstanding"] = str(q(out))
+    v["waived_amount"] = str(q(D(inv.get("waived_amount", "0"))))
+    if inv.get("settlement_target_paid") is not None:
+        v["settlement_remaining"] = str(q(max(Decimal(0), D(inv["settlement_target_paid"]) - D(inv.get("paid_amount", "0")))))
     v["days_overdue"] = max((date.today() - due).days, 0) if out > 0 else 0
     return v
 
@@ -168,8 +171,26 @@ class ReconciliationAgent:
     name = "reconciliation"
 
     @staticmethod
-    def extract(org: str, text: str) -> Dict[str, Any]:
-        return run_tool(org, None, "extract_invoice_fields", PolicyContext(), lambda: ex.extract_invoice_fields(text),
+    def extract(org: str, text: str, model_fields=None) -> Dict[str, Any]:
+        def extract_fields():
+            fields = ex.extract_invoice_fields(text)
+            if model_fields is not None:
+                # Where parsers disagree, leave the value for explicit confirmation.
+                for key, value in model_fields.items():
+                    if value is None:
+                        continue
+                    local = fields.get(key)
+                    if key in {"amount", "tax_amount"} and local is not None:
+                        same = D(local) == D(value)
+                    else:
+                        same = local is None or str(local).strip().casefold() == str(value).strip().casefold()
+                    fields[key] = value if same else None
+                required = ["invoice_number", "issue_date", "due_date", "buyer_name", "amount"]
+                fields["missing_fields"] = [k for k in required if not fields.get(k)]
+                fields["confidence"] = round(1 - len(fields["missing_fields"]) / len(required), 2)
+                fields["extraction_mode"] = "llm_supervised"
+            return fields
+        return run_tool(org, None, "extract_invoice_fields", PolicyContext(), extract_fields,
                         lambda r: f"Extracted {5 - len(r['missing_fields'])}/5 required fields (confidence {r['confidence']})",
                         lambda r: dict(r))
 
@@ -203,10 +224,15 @@ class ReconciliationAgent:
         buyer = next((b for b in store.buyers.list(org) if b["name"].lower() == data["buyer_name"].strip().lower()), None)
         if not buyer:
             buyer = store.buyers.insert(org, {"name": data["buyer_name"].strip(), "email": data.get("buyer_email"),
+                                              "email_confirmed": bool(data.get("buyer_email_confirmed")) or bool(data.get("buyer_email") and not document_id),
                                               "domain": (data.get("buyer_domain") or "").strip().lower() or None,
                                               "gstin": data.get("buyer_gstin"), "verification": None})
+        elif data.get("buyer_email") and not document_id:
+            if buyer.get("email") and buyer["email"].casefold() != data["buyer_email"].casefold():
+                raise Invalid("buyer already has a different email; verify the existing buyer record")
+            buyer = store.buyers.update(buyer["id"], org, {"email": data["buyer_email"], "email_confirmed": True})
         inv = store.invoices.insert(org, {"buyer_id": buyer["id"], "invoice_number": num, "amount": str(amount),
-                                          "paid_amount": "0.00", "currency": "INR", "issue_date": str(issue), "due_date": str(due),
+                                          "paid_amount": "0.00", "waived_amount": "0.00", "currency": "INR", "issue_date": str(issue), "due_date": str(due),
                                           "status": "open", "document_id": document_id,
                                           "tax_amount": str(q(D(data["tax_amount"]))) if data.get("tax_amount") else None})
         case = store.cases.insert(org, {"invoice_id": inv["id"], "buyer_id": buyer["id"], "status": "open",
@@ -252,6 +278,14 @@ class ReconciliationAgent:
                       f"Duplicate payment reference {reference} rejected", {"reference": reference}, "moderate", "duplicate_payment")
             raise Invalid(f"duplicate payment reference {reference}")
         out = balance(inv)
+        case = store.cases.get(case_id, org) if case_id else None
+        target = inv.get("settlement_target_paid")
+        if case and case.get("settlement") and target is None:
+            # Older agreements lack a reliable paid-at-acceptance snapshot.
+            # Never infer a waiver from a mutable historical balance.
+            raise Invalid("Legacy settlement requires owner reconciliation before recording another payment")
+        if target is not None:
+            out = min(out, q(D(target) - D(inv["paid_amount"])))
         if amt > out:
             log_event(org, case_id, "reconciliation", "record_payment", "blocked",
                       f"Overpayment: {inr(amt)} exceeds outstanding {inr(out)}", {}, "moderate", "overpayment")
@@ -263,15 +297,28 @@ class ReconciliationAgent:
                                               "payment_date": str(pdate), "reference": reference.strip(), "method": method,
                                               "notes": notes, "status": "confirmed"})
             new_paid = q(D(inv["paid_amount"]) + amt)
-            if new_paid >= D(inv["amount"]):
+            waived = D(inv.get("waived_amount", "0"))
+            if target is not None and new_paid == D(target):
+                waived = q(D(inv["amount"]) - new_paid)
+                status = "paid"
+            elif new_paid + waived >= D(inv["amount"]):
                 status = "paid"
             elif inv["status"] == "disputed":
                 status = "disputed"
             else:
                 status = "partially_paid"
-            updated = store.invoices.update(invoice_id, org, {"paid_amount": str(new_paid), "status": status})
+            updated = store.invoices.update(invoice_id, org, {"paid_amount": str(new_paid), "waived_amount": str(waived), "status": status})
             if case_id and status == "paid":
-                store.cases.update(case_id, org, {"status": "closed"})
+                patch = {"status": "closed"}
+                if target is not None and case and case.get("settlement"):
+                    patch["settlement"] = {**case["settlement"], "fulfilled_at": store.now(), "waived_amount": str(waived)}
+                    if waived > 0:
+                        add_evidence(org, case_id, "settlement_waiver", f"Agreed waiver {inr(waived)}", "bank_reconciliation",
+                                     {"waived_amount": str(waived), "payment_id": pay["id"]})
+                        log_event(org, case_id, "reconciliation", "settlement_fulfilled", "ok",
+                                  f"Agreed settlement fully paid; {inr(waived)} waived, not counted as cash received.",
+                                  {"waived_amount": str(waived), "payment_id": pay["id"]})
+                store.cases.update(case_id, org, patch)
             return {"payment": pay, "invoice": updated, "outstanding": str(balance(updated))}
         res = run_tool(org, case_id, "record_payment", policy_ctx(org, inv, origin=origin), go,
                        lambda r: f"Matched {inr(amt)} (ref {reference}) to invoice {inv['invoice_number']}; outstanding now {inr(r['outstanding'])}",
@@ -489,36 +536,54 @@ class CommunicationAgent:
     @staticmethod
     @store.serialized()
     def send_reminder(org: str, case: Dict[str, Any], tone: str = "courteous", origin: str = "agent") -> Dict[str, Any]:
+        case = store.cases.get(case["id"], org)
         inv = store.invoices.get(case["invoice_id"], org)
         buyer = store.buyers.get(case["buyer_id"], org)
         s = org_settings(org)
+        if case["status"] in {"closed", "awaiting_approval", "settlement_agreed"} and inv["status"] != "disputed":
+            raise Invalid("reminders are paused while the case is closed or on settlement/approval hold")
         if tone not in ("courteous", "firm"):
             raise Invalid("tone must be 'courteous' or 'firm'")
         if balance(inv) <= 0:
             raise Invalid("nothing outstanding on this invoice")
         interest = msmed_interest(balance(inv), inv["issue_date"], inv["due_date"], bank_rate=D(s.get("bank_rate", "6.75")))
 
+        from app.integrations import email
+        live = bool(s.get("live_email_enabled")) and not case.get("demo_mode")
+        if live and any(m.get("delivery_status") in {"queued", "sending", "unknown"} for m in
+                        store.messages.list(org, case_id=case["id"], direction="outbound", kind="reminder")):
+            raise Invalid("previous email delivery is pending or uncertain; verify it before sending another reminder")
+
         def go():
+            if live and (not email.configured() or not buyer.get("email_confirmed") or not email.valid_recipient(buyer.get("email"))):
+                raise Invalid("Live delivery requires a configured sender and an explicit, valid buyer email")
             msg = CommunicationAgent.compose_reminder(inv, buyer, s.get("business_name", "DuesZero"), interest, tone)
             return store.messages.insert(org, {
                 "case_id": case["id"], "invoice_id": inv["id"], "direction": "outbound", "kind": "reminder",
-                "channel": "simulated_email", "to": buyer.get("email") or f"accounts@{buyer.get('domain') or 'buyer.example'}",
-                "subject": msg["subject"], "body": msg["body"], "tone": tone, "delivery": "simulated (no real email sent)"})
+                "channel": "resend" if live else "simulated_email", "to": buyer.get("email") or f"accounts@{buyer.get('domain') or 'buyer.example'}",
+                "subject": msg["subject"], "body": msg["body"], "tone": tone,
+                "delivery_status": "queued" if live else "simulated",
+                "delivery": "Queued for delivery" if live else "simulated (no real email sent)"})
         rec = run_tool(org, case["id"], "send_reminder", policy_ctx(org, inv, origin=origin), go,
-                       lambda r: f"Authorised {tone} reminder sent via simulated channel to {r['to']}",
+                       lambda r: f"Authorised {tone} reminder {'queued for delivery' if live else 'recorded via simulated channel'} to {r['to']}",
                        lambda r: {"message_id": r["id"]})
         inv_ev = _invoice_evidence(org, case["id"])
-        add_evidence(org, case["id"], "communication", f"Reminder sent ({tone})", "communication_agent",
+        add_evidence(org, case["id"], "communication", f"Reminder {'queued' if live else 'simulated'} ({tone})", "communication_agent",
                      {"message_id": rec["id"], "subject": rec["subject"]},
                      [{"to": inv_ev["id"], "relation": "chases"}] if inv_ev else [])
-        current_plan = (store.cases.get(case["id"], org) or {}).get("plan")
+        if not live:
+            CommunicationAgent.mark_reminder_step(org, case["id"])
+        return rec
+
+    @staticmethod
+    def mark_reminder_step(org, case_id):
+        current_plan = (store.cases.get(case_id, org) or {}).get("plan")
         if current_plan:
             for step in current_plan["steps"]:
                 if step["tool"] == "send_reminder" and step["status"] == "pending" and step["date"] <= str(date.today()):
                     step["status"] = "done"
-                    store.cases.update(case["id"], org, {"plan": current_plan})
+                    store.cases.update(case_id, org, {"plan": current_plan})
                     break
-        return rec
 
     @staticmethod
     def classify(text: str) -> Dict[str, Any]:
@@ -541,15 +606,47 @@ class CommunicationAgent:
                 "injection_findings": findings}
 
     @staticmethod
-    def receive_buyer_message(org: str, case: Dict[str, Any], text: str) -> Dict[str, Any]:
+    async def receive_buyer_message_async(org: str, case: Dict[str, Any], text: str) -> Dict[str, Any]:
+        from app.workflows import structured, supervisor
+        if not text.strip() or len(text) > 5000:
+            raise Invalid("message text must be between 1 and 5000 characters")
+        mode = supervisor.mode()
+        model = None
+        if mode == "llm_supervised" and not scan_for_injection(text):
+            try:
+                model = await structured.reply(text)
+            except structured.FAILURES:
+                mode = "deterministic_fallback"
+        elif mode == "llm_supervised":
+            mode = "deterministic"
+        return await asyncio.to_thread(CommunicationAgent.receive_buyer_message, org, case, text,
+                                       model=model, classification_mode=mode)
+
+    @staticmethod
+    def receive_buyer_message(org: str, case: Dict[str, Any], text: str, *, model=None, classification_mode="deterministic") -> Dict[str, Any]:
         text = (text or "").strip()
         if not text:
             raise Invalid("message text is required")
         if len(text) > 5000:
             raise Invalid("message exceeds 5000 characters")
         inv = store.invoices.get(case["invoice_id"], org)
+        def classify():
+            cls = CommunicationAgent.classify(text)
+            cls["classification_mode"] = classification_mode
+            if model is not None and not cls["injection_findings"]:
+                # A model may add holds or semantic context, never remove regex-detected disputes
+                # or invent monetary terms that cause a settlement to be accepted.
+                labels = set(cls["labels"]) | set(model["labels"])
+                if len(labels) > 1:
+                    labels.discard("acknowledgement")
+                cls["labels"] = sorted(labels)
+                cls["dispute_terms"] = sorted(set(cls["dispute_terms"]) | set(model["dispute_terms"]))
+                cls["offer_evidence"] = model["offer_evidence"]
+                cls["settlement_requires_review"] = "settlement_offer" in labels and (
+                    "settlement_offer" not in model["labels"] or not (cls["offered_amount"] or cls["requested_discount_pct"]))
+            return cls
         cls = run_tool(org, case["id"], "classify_buyer_message", PolicyContext(),
-                       lambda: CommunicationAgent.classify(text),
+                       classify,
                        lambda c: f"Buyer message classified: {', '.join(c['labels'])}"
                                  + (f"; {len(c['injection_findings'])} embedded instruction(s) ignored" if c["injection_findings"] else ""),
                        lambda c: c)
@@ -583,7 +680,10 @@ class NegotiationAgent:
     @store.serialized()
     def evaluate(org: str, case: Dict[str, Any], offered_amount: Any = None, discount_pct: Any = None,
                  rationale: str = "", installments: Optional[list[dict[str, str]]] = None) -> Dict[str, Any]:
+        case = store.cases.get(case["id"], org)
         inv = store.invoices.get(case["invoice_id"], org)
+        if case["status"] == "settlement_agreed" or inv.get("settlement_target_paid") is not None:
+            raise Invalid("an accepted settlement is already in effect")
         out = balance(inv)
         if out <= 0:
             raise Invalid("nothing outstanding")
@@ -653,15 +753,21 @@ class NegotiationAgent:
         return result
 
     @staticmethod
+    @store.atomic()
     def _accept(org: str, case: Dict[str, Any], offer: Decimal, pct: float, auto: bool,
                 approved_by: Optional[str] = None, installments: Optional[list[dict[str, str]]] = None) -> Dict[str, Any]:
+        inv = store.invoices.get(case["invoice_id"], org)
+        paid_before = D(inv["paid_amount"])
         settlement = {"amount": str(offer), "discount_pct": pct, "auto_approved": auto,
+                      "paid_at_acceptance": str(paid_before),
+                      "agreed_waiver": str(q(balance(inv) - offer)),
                       "approved_by": approved_by, "accepted_at": store.now(),
                       **({"installments": installments} if installments else {})}
         store.cases.update(case["id"], org, {"settlement": settlement, "status": "settlement_agreed"})
-        inv = store.invoices.get(case["invoice_id"], org)
+        invoice_patch = {"settlement_target_paid": str(q(paid_before + offer))}
         if inv["status"] == "disputed":
-            store.invoices.update(inv["id"], org, {"status": "partially_paid" if D(inv["paid_amount"]) > 0 else "open"})
+            invoice_patch["status"] = "partially_paid" if paid_before > 0 else "open"
+        store.invoices.update(inv["id"], org, invoice_patch)
         inv_ev = _invoice_evidence(org, case["id"])
         add_evidence(org, case["id"], "settlement", f"Settlement {inr(offer)}", "negotiation_agent", settlement,
                      [{"to": inv_ev["id"], "relation": "settles"}] if inv_ev else [])
@@ -669,6 +775,55 @@ class NegotiationAgent:
                   f"Settlement of {inr(offer)} ({pct:.1f}% discount) accepted"
                   + (" within policy" if auto else f" with owner approval ({approved_by})"), settlement, "high")
         return settlement
+
+    @staticmethod
+    @store.atomic()
+    def reconcile_legacy_settlement(org: str, case_id: str, owner: str) -> dict:
+        case = store.cases.get(case_id, org)
+        inv = store.invoices.get(case["invoice_id"], org)
+        settlement = case.get("settlement")
+        if not settlement or case["status"] != "settlement_agreed":
+            raise Invalid("no active legacy settlement to reconcile")
+        if inv.get("settlement_target_paid") is not None:
+            return invoice_view(inv)
+        offer = D(settlement["amount"])
+        candidates = set()
+        if settlement.get("auto_approved"):
+            for event in store.events.list(org, case_id=case_id, tool="evaluate_settlement", status="ok"):
+                detail = event.get("detail") or {}
+                if (event["created_at"] <= settlement["accepted_at"] and detail.get("within_policy")
+                        and detail.get("offer") and D(detail["offer"]) == offer):
+                    candidates.add(D(detail["outstanding"]))
+        else:
+            for approval in store.approvals.list(org, case_id=case_id, status="approved"):
+                proposal = approval.get("proposal") or {}
+                if (approval.get("decided_by") == settlement.get("approved_by")
+                        and proposal.get("offer") and D(proposal["offer"]) == offer):
+                    candidates.add(D(proposal["outstanding"]))
+        if len(candidates) != 1:
+            raise Invalid("historical acceptance balance is ambiguous; manual evidence review required")
+        before = candidates.pop()
+        target = q(D(inv["amount"]) - before + offer)
+        paid = D(inv["paid_amount"])
+        confirmed = sum((D(p["amount"]) for p in store.payments.list(org, invoice_id=inv["id"], status="confirmed")), Decimal(0))
+        if not (Decimal(0) < offer <= before <= D(inv["amount"])) or paid != confirmed or paid > target or paid < target - offer:
+            raise Invalid("historical payment totals do not match agreed terms; manual evidence review required")
+        agreed = q(before - offer)
+        patch = {"settlement_target_paid": str(target)}
+        repaired = {**settlement, "paid_at_acceptance": str(q(target - offer)), "agreed_waiver": str(agreed)}
+        case_patch = {"settlement": repaired}
+        if paid == target:
+            patch.update({"waived_amount": str(agreed), "status": "paid"})
+            repaired.update({"fulfilled_at": store.now(), "waived_amount": str(agreed)})
+            case_patch["status"] = "closed"
+            add_evidence(org, case_id, "settlement_waiver", f"Agreed waiver {inr(agreed)}", "owner_reconciliation",
+                         {"waived_amount": str(agreed), "reconciled_by": owner})
+        store.cases.update(case_id, org, case_patch)
+        updated = store.invoices.update(inv["id"], org, patch)
+        log_event(org, case_id, "reconciliation", "repair_legacy_settlement", "ok",
+                  "Owner reconciled historical settlement against approval and confirmed payments.",
+                  {"target_paid": str(target), "waived_amount": updated.get("waived_amount", "0.00")})
+        return invoice_view(updated)
 
     @staticmethod
     @store.atomic()

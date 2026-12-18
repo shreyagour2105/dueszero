@@ -11,6 +11,7 @@ from app.core.config import settings
 from app.engine.recovery import (
     CommunicationAgent,
     Denied,
+    Invalid,
     InvestigationAgent,
     PlanningAgent,
     balance,
@@ -75,13 +76,34 @@ def _remind(state: RecoveryState):
         if not days:
             return {"reminder": {"status": "not_overdue"}}
         reminders = store.messages.list(org, case_id=case["id"], direction="outbound", kind="reminder")
+        pending = next((m for m in reminders if m.get("delivery_status") in {"queued", "sending"}), None)
+        if pending:
+            return {"reminder": {"status": "queued", "message_id": pending["id"]}}
         if reminders and not _follow_up_due(org, case, reminders):
             return {"reminder": {"status": "already_sent"}}
         try:
             message = CommunicationAgent.send_reminder(org, case, "firm" if days > 45 else "courteous")
         except Denied as error:
             return {"reminder": {"status": "blocked", "rule": error.decision.rule}}
-        return {"reminder": {"status": "simulated", "message_id": message["id"]}}
+        except Invalid as error:
+            return {"reminder": {"status": "blocked", "rule": str(error)}}
+        return {"reminder": {"status": message.get("delivery_status", "simulated"), "message_id": message["id"]}}
+
+
+async def dispatch_reminder(org, case_id, reminder):
+    from app.integrations import email
+    if not reminder or not reminder.get("message_id"):
+        return reminder
+    if reminder["status"] == "simulated":
+        await notify_n8n(org, case_id, "reminder.sent", {"case_id": case_id, "simulated": True})
+    elif reminder["status"] == "queued":
+        msg = await asyncio.to_thread(store.messages.get, reminder["message_id"], org)
+        prior = msg.get("delivery_status")
+        msg = await email.deliver(org, msg)
+        reminder = {**reminder, "status": msg["delivery_status"], "delivery": msg["delivery"]}
+        if reminder["status"] == "accepted" and prior == "queued":
+            await notify_n8n(org, case_id, "reminder.sent", {"case_id": case_id, "simulated": False})
+    return reminder
 
 
 _graph = StateGraph(RecoveryState)
@@ -112,8 +134,7 @@ async def run(org: str, case_id: str, *, resume: bool = False, job_id: str | Non
         "investigation": None, "plan": None, "reminder": None,
     })
     reminder = result["reminder"]
-    if reminder and reminder["status"] == "simulated":
-        await notify_n8n(org, case_id, "reminder.sent", {"case_id": case_id})
+    result["reminder"] = await dispatch_reminder(org, case_id, reminder)
     return {**model_result, **{key: result[key] or model_result.get(key) for key in
                               ("investigation", "plan", "reminder")}, "mode": mode}
 

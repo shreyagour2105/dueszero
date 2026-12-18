@@ -1,1 +1,0 @@
-"""Core models for DuesZero application."""

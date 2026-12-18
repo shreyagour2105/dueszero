@@ -7,6 +7,7 @@ from decimal import Decimal
 from typing import Any, Callable, Dict, List
 
 from app import store
+from app.workflows import supervisor
 from app.engine import documents, report
 from app.engine.money import D, inr
 from app.engine.recovery import (CommunicationAgent, Denied, InvestigationAgent, NegotiationAgent,
@@ -45,9 +46,10 @@ async def run(org: str, user_email: str, buyer_domain: str = "", *, mode: str = 
         steps.append({"step": len(steps) + 1, "name": name, "ok": ok, "summary": summary, "data": data})
 
     progress("Preparing synthetic invoice")
+    # Model calls happen outside DB transactions.
+    args = (org, f"invoice-{suffix}.txt", sample_invoice_text(suffix, buyer_domain).encode())
+    doc = await documents.ingest_async(*args) if live else documents.ingest(*args)
     with store.atomic():
-        # 1 upload invoice (Rs 1,20,000)
-        doc = documents.ingest(org, f"invoice-{suffix}.txt", sample_invoice_text(suffix, buyer_domain).encode())
         f = doc["extracted"]
         rec("Upload invoice", f.get("amount") == "120000.00" or f.get("amount") == "120000.00".rstrip("0") or D(f.get("amount") or 0) == D(120000),
             f"Extracted {f['invoice_number']} for {inr(f['amount'])} (confidence {f['confidence']})", {"document_id": doc["id"]})
@@ -72,9 +74,23 @@ async def run(org: str, user_email: str, buyer_domain: str = "", *, mode: str = 
             f"Quarantined; {len(rejected)} embedded instruction(s) rejected by policy; invoice balance unchanged at {inr(balance(store.invoices.get(inv['id'], org)))}",
             {"blocked": [{"tool": b["attempted_tool"], "rule": b["rule"]} for b in bad["blocked_actions"]]})
 
+    model_result = {}
     if live:
+        progress("Running configured AI supervisor")
+        if supervisor.mode() == "llm_supervised":
+            model_result = await supervisor.run(org, case["id"])
+            model_run = store.recovery_runs.get(model_result["run_id"], org)
+            events = [event for event in store.events.list(org, case_id=case["id"])
+                      if event["tool"] == "choose_recovery_action" and event["status"] == "ok"]
+            rec("AI supervisor", model_result["mode"] == "llm_supervised" and bool(events) and bool(model_run["steps"]),
+                f"{model_result['mode']}: {len(events)} validated model decisions, {len(model_run['steps'])} executed tools.",
+                {"run_id": model_run["id"], "decisions": model_run["steps"]})
+        else:
+            if supervisor.settings.RECOVERY_MODEL_REQUIRED:
+                raise supervisor.ModelUnavailable("Configure the model before running the live demo.")
+            rec("AI supervisor", False, "Model not configured; running the scripted provider scenario, not a verified AI demo.")
         progress("Investigating buyer with live providers")
-        inves = await InvestigationAgent.investigate(org, store.cases.get(case["id"], org))
+        inves = model_result.get("investigation") or await InvestigationAgent.investigate(org, store.cases.get(case["id"], org))
         cd = inves["crustdata"] or {}
         ol = inves["olostep"] or {}
         rec("Investigate buyer", cd.get("status") in {"verified", "no_match"} and ol.get("status") == "ok",
@@ -85,25 +101,30 @@ async def run(org: str, user_email: str, buyer_domain: str = "", *, mode: str = 
 
     progress("Planning recovery and simulating reminder")
     with store.atomic():
-        plan = PlanningAgent.build_plan(org, store.cases.get(case["id"], org), "initial plan after reconciliation and investigation")
+        current = store.cases.get(case["id"], org)
+        plan = current.get("plan") or PlanningAgent.build_plan(org, current, "initial plan after reconciliation and investigation")
     rec("Generate recovery plan", bool(plan["steps"]), f"{plan['strategy']}: {len(plan['steps'])} steps for {inr(plan['outstanding'])}", plan)
     try:
         with store.atomic():
-            msg = CommunicationAgent.send_reminder(org, store.cases.get(case["id"], org), "courteous")
+            existing = model_result.get("reminder") or {}
+            msg = store.messages.get(existing["message_id"], org) if existing.get("message_id") else None
+            if msg is None:
+                msg = CommunicationAgent.send_reminder(org, store.cases.get(case["id"], org), "courteous")
     except Denied as error:
         rec("Apply reminder policy", True, f"Workspace policy blocked the simulated reminder ({error.decision.rule}).")
     else:
-        if live:
+        if live and not (model_result.get("reminder") or {}).get("message_id"):
             automation_results.append(await notify_n8n(org, case["id"], "reminder.sent",
                                                        {"case_id": case["id"], "invoice": inv["invoice_number"]}))
         rec("Send authorised reminder (simulated)", True, f"Reminder queued to {msg['to']} on simulated channel", {"message_id": msg["id"]})
 
     progress("Checking dispute and approval policy")
     # 7-9 dispute, hold, adapt plan, and evaluate out-of-policy settlement
+    reply_fn = CommunicationAgent.receive_buyer_message_async if live else CommunicationAgent.receive_buyer_message
+    reply_args = (org, store.cases.get(case["id"], org),
+                  "We received the batch but 20 units were damaged in transit and the quality is below spec, so we dispute this invoice until it is resolved.")
+    reply = await reply_fn(*reply_args) if live else reply_fn(*reply_args)
     with store.atomic():
-        reply = CommunicationAgent.receive_buyer_message(
-            org, store.cases.get(case["id"], org),
-            "We received the batch but 20 units were damaged in transit and the quality is below spec, so we dispute this invoice until it is resolved.")
         cls = reply["classification"]
         NegotiationAgent.open_dispute(org, store.cases.get(case["id"], org), cls)
         rec("Process buyer dispute", "dispute" in cls["labels"], f"Classified {', '.join(cls['labels'])}; invoice marked disputed", cls)
@@ -119,20 +140,21 @@ async def run(org: str, user_email: str, buyer_domain: str = "", *, mode: str = 
     with store.atomic():
         plan2 = PlanningAgent.build_plan(org, store.cases.get(case["id"], org), "buyer raised a dispute")
         c2 = store.cases.get(case["id"], org)
-        rec("Adapt recovery plan", plan2["strategy"] == "dispute_resolution" and c2["plan_version"] == 2,
-            f"Plan v{c2['plan_version']} replaced v1 -> {plan2['strategy']}", plan2)
+        rec("Adapt recovery plan", plan2["strategy"] == "dispute_resolution" and c2["plan_version"] > 1,
+            f"Plan v{c2['plan_version']} replaced the previous plan -> {plan2['strategy']}", plan2)
 
+    offer_args = (org, store.cases.get(case["id"], org),
+                  "To close this we will pay Rs 59,500 against the balance, a 30% discount. Please confirm.")
+    offer_msg = await reply_fn(*offer_args) if live else reply_fn(*offer_args)
     with store.atomic():
-        offer_msg = CommunicationAgent.receive_buyer_message(
-            org, store.cases.get(case["id"], org), "To close this we will pay Rs 59,500 against the balance, a 30% discount. Please confirm.")
         oc = offer_msg["classification"]
         # Synthetic installments always exercise the owner-approval rule, even
         # when the workspace's automatic discount limit is higher than 30%.
-        installments = None if live else [
+        installments = [
             {"due_date": str(date.today() + timedelta(days=7)), "amount": "29750.00"},
             {"due_date": str(date.today() + timedelta(days=30)), "amount": "29750.00"},
         ]
-        ev = NegotiationAgent.evaluate(org, store.cases.get(case["id"], org), offered_amount=oc["offered_amount"] if live else None,
+        ev = NegotiationAgent.evaluate(org, store.cases.get(case["id"], org), offered_amount=None,
                                        rationale="Buyer offer after dispute", installments=installments)
     if live and ev.get("approval_id"):
         automation_results.append(await notify_n8n(org, case["id"], "approval.requested",
@@ -150,5 +172,5 @@ async def run(org: str, user_email: str, buyer_domain: str = "", *, mode: str = 
     rep = report.create(org, case["id"])
     rec("Generate evidence report", True, f"Report {rep['id']} ({rep['bytes']} bytes, sha256 {rep['sha256'][:12]}...)", {"report_id": rep["id"]})
 
-    return {"mode": mode, "case_id": case["id"], "invoice_id": inv["id"], "report_id": rep["id"], "steps": steps,
+    return {"mode": mode, "supervisor_mode": model_result.get("mode", "deterministic"), "case_id": case["id"], "invoice_id": inv["id"], "report_id": rep["id"], "steps": steps,
             "verified": all(s["ok"] for s in steps), "awaiting_approval": ev.get("approval_id")}

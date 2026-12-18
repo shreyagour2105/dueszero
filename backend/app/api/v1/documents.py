@@ -25,7 +25,7 @@ def list_documents(user=auth.CurrentUser):
 async def upload(file: UploadFile = File(...), user=auth.CurrentUser):
     data = await file.read(docs.MAX_BYTES + 1)
     try:
-        return docs.ingest(user["org_id"], file.filename or "", data)
+        return await docs.ingest_async(user["org_id"], file.filename or "", data)
     except Invalid as e:
         raise HTTPException(status_code=422, detail=str(e))
 

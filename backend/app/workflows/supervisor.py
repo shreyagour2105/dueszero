@@ -20,7 +20,7 @@ Action = Literal["investigate", "plan", "remind", "finish"]
 TOOLS = {
     "investigate": "Collect buyer verification and public evidence for this case.",
     "plan": "Build or refresh the case recovery plan using the current invoice and evidence.",
-    "remind": "Ask policy to record a due simulated reminder for the current case.",
+    "remind": "Ask policy to record a due reminder for the current case.",
     "finish": "Finish this review when no further action is appropriate.",
 }
 
@@ -48,6 +48,13 @@ class ModelUnavailable(RuntimeError):
 
 def model_connection() -> tuple[str, str]:
     provider = settings.RECOVERY_MODEL_PROVIDER
+    if provider == "auto":
+        if settings.RECOVERY_MODEL_BASE_URL and settings.RECOVERY_MODEL_API_KEY:
+            provider = "openai-compatible"
+        elif settings.GEMINI_API_KEY:
+            provider = "gemini"
+        elif settings.OPENAI_API_KEY:
+            provider = "openai"
     if provider == "gemini":
         return GEMINI_BASE_URL, (settings.GEMINI_API_KEY or "").strip()
     if provider == "openai":
@@ -62,7 +69,7 @@ def mode() -> str:
         return "deterministic"
     base_url, key = model_connection()
     if not settings.LANGGRAPH_MODEL.strip() or not key or not base_url:
-        return "deterministic_fallback"
+        return "deterministic" if settings.RECOVERY_MODEL_PROVIDER == "auto" and not key else "deterministic_fallback"
     return "llm_supervised"
 
 async def choose(facts: dict, available: list[str]) -> tuple[Action, str]:
@@ -175,7 +182,7 @@ def _apply_and_checkpoint(state: State) -> dict:
 
 
 async def execute(state: State):
-    from app.workflows.recovery import _investigate, notify_n8n
+    from app.workflows.recovery import _investigate, dispatch_reminder
 
     if state["action"] == "investigate":
         outcome = await _investigate(state, allow_planned=True)
@@ -183,9 +190,11 @@ async def execute(state: State):
 
     checkpoint = await asyncio.to_thread(_apply_and_checkpoint, state)
     reminder = checkpoint["result"].get("reminder")
-    if state["action"] == "remind" and reminder["status"] == "simulated":
-        # Commit before delivery. A restart cannot repeat this side effect.
-        await notify_n8n(state["org_id"], state["case_id"], "reminder.sent", {"case_id": state["case_id"]})
+    if state["action"] == "remind":
+        # Commit the queued reminder before external delivery. Resume cannot dispatch twice.
+        checkpoint["result"]["reminder"] = await dispatch_reminder(state["org_id"], state["case_id"], reminder)
+        checkpoint["steps"][-1]["outcome"] = _summary("remind", checkpoint["result"]["reminder"])
+        store.recovery_runs.update(state["run_id"], state["org_id"], checkpoint)
     return checkpoint
 
 
@@ -218,6 +227,11 @@ async def run(org: str, case_id: str, *, resume: bool = False, job_id: str | Non
         else:
             run = store.recovery_runs.insert(org, {"case_id": case_id, "job_id": job_id, "status": "running", "steps": [],
                                                    "result": {"investigation": None, "plan": None, "reminder": None}})
+    reminder = run["result"].get("reminder")
+    if reminder and reminder.get("status") == "queued":
+        from app.workflows.recovery import dispatch_reminder
+        run["result"]["reminder"] = await dispatch_reminder(org, case_id, reminder)
+        store.recovery_runs.update(run["id"], org, {"result": run["result"]})
     result = await workflow.ainvoke({
         "org_id": org, "case_id": case_id, "run_id": run["id"], "result": run["result"],
         "steps": run["steps"], "action": "finish", "basis": "", "unavailable": False,

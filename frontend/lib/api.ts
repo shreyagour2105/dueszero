@@ -143,13 +143,13 @@ export function useApi<T>(path: string | null) {
 /* ---------- API types (mirroring the FastAPI OpenAPI responses) ---------- */
 export type Invoice = {
   id: string; case_id?: string; invoice_number: string; buyer_id: string; buyer_name: string; buyer_verification?: string | null;
-  amount: string; paid_amount: string; outstanding: string; issue_date: string; due_date: string; days_overdue: number; status: string;
+  amount: string; paid_amount: string; waived_amount?: string; settlement_remaining?: string; outstanding: string; issue_date: string; due_date: string; days_overdue: number; status: string;
   document_id?: string | null;
 };
 export type Payment = { id: string; invoice_id: string; invoice_number?: string; amount: string; payment_date: string; reference: string; method: string; status: string; notes?: string | null };
 export type DocumentRec = {
   id: string; filename: string; size: number; sha256: string; status: string; quarantined: boolean; invoice_id: string | null;
-  extracted: { invoice_number?: string; issue_date?: string; due_date?: string; buyer_name?: string; amount?: string; buyer_gstin?: string; missing_fields: string[]; confidence: number };
+  extracted: { invoice_number?: string; issue_date?: string; due_date?: string; buyer_name?: string; amount?: string; buyer_gstin?: string; missing_fields: string[]; confidence: number; extraction_mode?: string; buyer_email?: string };
   findings: { rule: string; severity: string; snippet: string }[];
   blocked_actions: { rule: string; attempted_tool: string; snippet: string; executed: boolean; reason?: string }[];
   text_preview?: string; created_at: string;
@@ -158,7 +158,7 @@ export type AgentEvent = { id: string; case_id: string | null; agent: string; to
 export type CaseSummary = { id: string; title: string; status: string; invoice_number: string; buyer_name: string; outstanding: string; days_overdue: number; plan_version: number; strategy?: string | null; created_at: string };
 export type PlanStep = { day: number; date: string; action: string; tool: string; rationale: string; status: string };
 export type Plan = { strategy: string; steps: PlanStep[]; outstanding: string; days_overdue: number; statutory_interest: string; buyer_verification: string };
-export type Message = { id: string; direction: "inbound" | "outbound"; kind: string; channel: string; to?: string; subject?: string; body: string; created_at: string; delivery?: string; classification?: { labels: string[] } };
+export type Message = { id: string; direction: "inbound" | "outbound"; kind: string; channel: string; to?: string; subject?: string; body: string; created_at: string; delivery?: string; delivery_status?: string; classification?: { labels: string[]; classification_mode?: string } };
 export type Installment = { due_date: string; amount: string };
 export type Approval = { id: string; case_id: string; invoice_id: string; kind: string; status: string; risk: string; title: string; summary: string; proposal: { offer: string; discount_pct: number; outstanding: string; rationale?: string; installments?: Installment[] }; recommended: string; created_at: string; decided_by?: string; note?: string };
 export type Buyer = { id: string; name: string; domain?: string | null; email?: string | null; verification?: { status: string; matched_name?: string; domain?: string; confidence?: number; website?: string; linkedin?: string; description?: string; employee_count?: string | number; year_founded?: number } | null; risk?: { score: number; band: string; reasons: string[]; method: string } };
@@ -169,7 +169,7 @@ export type CaseDetail = {
 };
 export type Graph = { nodes: { id: string; kind: string; label: string; source: string; status: string; data: Record<string, unknown> }[]; edges: { from: string; to: string; relation: string }[] };
 export type Dashboard = {
-  empty: boolean; totals: { invoiced: string; recovered: string; outstanding: string; overdue: string; disputed: string };
+  empty: boolean; totals: { invoiced: string; recovered: string; waived?: string; outstanding: string; overdue: string; disputed: string };
   counts: { invoices: number; cases: number; pending_approvals: number; blocked_actions: number };
   aging: Record<string, string>; recoveries: { date: string; amount: string }[]; cases_by_status: Record<string, number>; recent_events: AgentEvent[];
 };
@@ -177,7 +177,7 @@ export type Automation = { id: string; name: string; event: string; enabled: boo
 export type Integration = { name: string; key: string; configured: boolean; status: "verified" | "configured" | "unavailable" | "simulated"; purpose: string; last_call: { at: string; status: string; summary: string } | null };
 export type AgentInfo = { name: string; tools: { name: string; risk: string; mutates: boolean; description: string }[]; calls: number; ok: number; blocked: number; needs_approval: number; errors: number };
 export type EvalRun = { id: string; created_at: string; passed: number; total: number; suites: Record<string, { passed: number; total: number; cases: { name: string; pass: boolean; detail?: string }[] }> };
-export type DemoResult = { mode?: "synthetic" | "live"; case_id: string; invoice_id: string; report_id: string; verified: boolean; awaiting_approval: string | null; steps: { step: number; name: string; ok: boolean; summary: string }[] };
+export type DemoResult = { mode?: "synthetic" | "live"; supervisor_mode?: string; case_id: string; invoice_id: string; report_id: string; verified: boolean; awaiting_approval: string | null; steps: { step: number; name: string; ok: boolean; summary: string }[] };
 export type ReportRec = { id: string; case_id: string; title: string; sha256: string; bytes: number; created_at: string };
 
 type JobStatus = "queued" | "running" | "retrying" | "interrupted" | "completed" | "failed";

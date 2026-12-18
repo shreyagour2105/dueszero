@@ -15,7 +15,7 @@ from app.engine import auth, evals
 from app.engine.money import D, q
 from app.engine.recovery import invoice_view, notify_n8n, org_settings
 from app.engine.security import TOOLS
-from app.integrations import n8n
+from app.integrations import n8n, email
 from app.integrations.crustdata import get_crustdata_client
 from app.integrations.olostep import OlostepClient
 from app.workflows import jobs, supervisor
@@ -42,6 +42,7 @@ def dashboard(user=auth.CurrentUser):
     payments = store.payments.list(org, status="confirmed")
     total = sum((D(i["amount"]) for i in invs), Decimal(0))
     recovered = sum((D(p["amount"]) for p in payments), Decimal(0))
+    waived = sum((D(i["waived_amount"]) for i in invs), Decimal(0))
     outstanding = sum((D(i["outstanding"]) for i in invs), Decimal(0))
     overdue = sum((D(i["outstanding"]) for i in invs if i["days_overdue"] > 0 and i["status"] != "disputed"), Decimal(0))
     disputed = sum((D(i["outstanding"]) for i in invs if i["status"] == "disputed"), Decimal(0))
@@ -60,7 +61,7 @@ def dashboard(user=auth.CurrentUser):
         status_counts[c["status"]] += 1
     return {
         "empty": not invs,
-        "totals": {"invoiced": str(q(total)), "recovered": str(q(recovered)), "outstanding": str(q(outstanding)),
+        "totals": {"invoiced": str(q(total)), "recovered": str(q(recovered)), "waived": str(q(waived)), "outstanding": str(q(outstanding)),
                    "overdue": str(q(overdue)), "disputed": str(q(disputed))},
         "counts": {"invoices": len(invs), "cases": len(store.cases.list(org)),
                    "pending_approvals": len(store.approvals.list(org, status="pending")),
@@ -129,18 +130,20 @@ def integrations(user=auth.CurrentUser):
         card("Olostep", "olostep", OlostepClient().configured, "olostep_scrape", "Public business evidence retrieval"),
         card("n8n", "n8n", n8n.configured(), "n8n_trigger", "Signed recovery webhooks. Verification requires a matching receipt.",
              lambda event: (event.get("detail") or {}).get("ok") is True),
+        card("Resend", "resend", email.configured(), "deliver_reminder", "Opt-in real reminder delivery. Verified means provider acceptance, not inbox delivery."),
         card("Recovery supervisor", "supervisor", supervisor.mode() == "llm_supervised", "choose_recovery_action",
              "Verification requires a validated model tool call in this workspace.",
              lambda event: (event.get("detail") or {}).get("model") == settings.LANGGRAPH_MODEL),
         {"name": "Keploy", "key": "keploy", "configured": bool(which("keploy")), "status": "configured" if which("keploy") else "unavailable",
          "purpose": "API test capture and replay (run from CLI; see keploy/README.md)", "last_call": None},
-    ], "email_status": "simulated", "storage_backend": settings.DATABASE_BACKEND,
+    ], "email_status": "live_enabled" if org_settings(user["org_id"]).get("live_email_enabled") and email.configured() else "simulated", "storage_backend": settings.DATABASE_BACKEND,
             "deployment_revision": os.getenv("RENDER_GIT_COMMIT")}
 
 
 class SettingsIn(BaseModel):
     business_name: Optional[str] = Field(default=None, max_length=120)
     reminders_authorised: Optional[bool] = None
+    live_email_enabled: Optional[bool] = None
     autonomous_recovery_enabled: Optional[bool] = None
     max_auto_discount_pct: Optional[float] = Field(default=None, ge=0, le=100)
     bank_rate: Optional[str] = None
@@ -152,6 +155,7 @@ def get_settings(user=auth.CurrentUser):
     return {
         **{k: s.get(k) for k in ("business_name", "reminders_authorised", "max_auto_discount_pct", "bank_rate", "timezone")},
         "autonomous_recovery_enabled": s.get("autonomous_recovery_enabled", False),
+        "live_email_enabled": s.get("live_email_enabled", False),
     }
 
 
@@ -161,6 +165,8 @@ def put_settings(body: SettingsIn, user=auth.CurrentUser):
         raise HTTPException(status_code=403, detail="workspace owner permission required")
     s = org_settings(user["org_id"])
     patch = {k: v for k, v in body.model_dump().items() if v is not None}
+    if patch.get("live_email_enabled") and not email.configured():
+        raise HTTPException(status_code=422, detail="Configure Resend API key and verified sender before enabling real email")
     if "bank_rate" in patch:
         try:
             if not (Decimal("0") < D(patch["bank_rate"]) < Decimal("20")):

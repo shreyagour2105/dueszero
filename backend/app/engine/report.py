@@ -27,7 +27,7 @@ def build_report_data(org: str, case_id: str) -> Dict[str, Any]:
         "generated_on": str(date.today()),
         "case": {"id": case["id"], "title": case.get("title"), "status": case["status"], "plan_version": case.get("plan_version", 0)},
         "business": s.get("business_name"),
-        "invoice": {k: inv[k] for k in ("invoice_number", "amount", "paid_amount", "outstanding", "issue_date", "due_date", "days_overdue", "status")},
+        "invoice": {k: inv[k] for k in ("invoice_number", "amount", "paid_amount", "waived_amount", "outstanding", "issue_date", "due_date", "days_overdue", "status")},
         "buyer": {"name": buyer["name"], "domain": buyer.get("domain"), "verification": buyer.get("verification"), "risk": buyer.get("risk")},
         "payments": [{"date": p["payment_date"], "amount": p["amount"], "reference": p["reference"], "method": p["method"]}
                      for p in store.payments.list(org, invoice_id=inv["id"])],
@@ -107,7 +107,7 @@ def render_pdf(data: Dict[str, Any]) -> bytes:
     inv, b = data["invoice"], data["buyer"]
     h("1. Financial position")
     for k, v in [("Invoice", inv["invoice_number"]), ("Issued / due", f"{inv['issue_date']} / {inv['due_date']}"),
-                 ("Invoice amount", inr(inv["amount"])), ("Received", inr(inv["paid_amount"])),
+                 ("Invoice amount", inr(inv["amount"])), ("Received", inr(inv["paid_amount"])), ("Waived", inr(inv.get("waived_amount", "0"))),
                  ("Outstanding", inr(inv["outstanding"])), ("Days overdue", inv["days_overdue"]),
                  ("Statutory interest accrued", inr(data["interest"]["interest"]) + f" ({data['interest']['days']} days at {data['interest']['rate_pa']}% p.a.)")]:
         line(f"{k}: {v}")

@@ -28,7 +28,7 @@ class Settings(BaseSettings):
     SUPABASE_STORAGE_BUCKET: str = "documents"
 
     # LangGraph
-    RECOVERY_MODEL_PROVIDER: Literal["deterministic", "gemini", "openai", "openai-compatible"] = "deterministic"
+    RECOVERY_MODEL_PROVIDER: Literal["auto", "deterministic", "gemini", "openai", "openai-compatible"] = "auto"
     RECOVERY_MODEL_BASE_URL: Optional[str] = None
     GEMINI_API_KEY: Optional[str] = None
     OPENAI_API_KEY: Optional[str] = None
@@ -57,7 +57,7 @@ class Settings(BaseSettings):
 
     # Email (Resend)
     RESEND_API_KEY: Optional[str] = None
-    RESEND_FROM_EMAIL: str = "noreply@dueszero.in"
+    RESEND_FROM_EMAIL: str = ""
 
     # Persistence
     DATABASE_BACKEND: Literal["sqlite", "turso"] = "sqlite"

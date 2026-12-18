@@ -34,7 +34,7 @@ export default function DemoPage() {
               {(id) => <Select id={id} value={mode} disabled={recovery.busy}
                 onChange={(e) => { setMode(e.target.value === "live" ? "live" : "synthetic"); setDErr(""); }}>
                 <option value="synthetic">Deterministic synthetic demo</option>
-                <option value="live">Live providers</option>
+                <option value="live">Live AI + providers</option>
               </Select>}
             </Field>
             {mode === "live" && <Field label="Buyer domain for live verification" error={dErr}>
@@ -57,7 +57,7 @@ export default function DemoPage() {
           {recovery.status && <p className="px-4 py-3 text-[13px] text-muted" aria-live="polite">{recovery.status}</p>}
           {res && (
             <>
-              {res.mode && <p className="px-4 pb-3 text-xs text-muted">{res.mode === "synthetic" ? "Deterministic synthetic demo" : "Live-provider demo"}</p>}
+              {res.mode && <p className="px-4 pb-3 text-xs text-muted">{res.mode === "synthetic" ? "Deterministic synthetic demo" : `Live-provider demo · ${res.supervisor_mode === "llm_supervised" ? "LLM supervised" : "AI not verified (rules/fallback)"}`}</p>}
               <ol className="divide-y divide-line">
                 {res.steps.map((s) => (
                   <li key={s.step} className="flex gap-3 px-4 py-3">
@@ -75,7 +75,7 @@ export default function DemoPage() {
           )}
         </Card>
       </div>
-      <p className="text-xs text-muted mt-4">Live-provider results depend on configured integrations. <Link href="/settings" className="underline underline-offset-2">See integration status</Link>.</p>
+      <p className="text-xs text-muted mt-4">The live demo executes configured AI and buyer verification. Outreach is simulated for every demo. <Link href="/settings" className="underline underline-offset-2">See integration status</Link>.</p>
     </>
   );
 }
