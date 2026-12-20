@@ -15,6 +15,20 @@ const dateOffset = days => new Date(Date.now() + days * 86400000).toISOString().
       if (response.status() >= 500 && response.headers()['x-smoke-injected'] !== 'true') failures.push(`${response.status()} ${response.url()}`);
     });
     page.on('pageerror', error => errors.push(error.message));
+    let readinessProbes = 0;
+    let registrationPosts = 0;
+    if (!demoOnly) {
+      await page.route('**/ready', async route => {
+        readinessProbes++;
+        if (readinessProbes === 1) return route.fulfill({ status: 502, headers: { 'access-control-allow-origin': origin, 'x-smoke-injected': 'true' }, body: '' });
+        if (readinessProbes === 2) return route.fulfill({ status: 503, headers: { 'access-control-allow-origin': origin, 'x-smoke-injected': 'true' }, json: { detail: { code: 'storage_starting' } } });
+        return route.continue();
+      });
+      await page.route('**/api/v1/auth/register', route => {
+        if (route.request().method() === 'POST') { registrationPosts++; assert.ok(readinessProbes >= 3); }
+        return route.continue();
+      });
+    }
     await page.goto(`${origin}/signup`);
     await page.waitForLoadState('networkidle');
     await page.getByLabel('Your name').fill('Test Owner');
@@ -23,6 +37,7 @@ const dateOffset = days => new Date(Date.now() + days * 86400000).toISOString().
     await page.getByLabel('Password', { exact: true }).fill('test-only-password');
     await page.getByRole('button', { name: 'Create workspace' }).click();
     await page.waitForURL('**/dashboard');
+    if (!demoOnly) { assert.equal(registrationPosts, 1); await page.unroute('**/ready'); await page.unroute('**/api/v1/auth/register'); }
     let caseURL;
     if (!demoOnly) {
       await page.getByRole('link', { name: 'Invoices', exact: true }).click();
